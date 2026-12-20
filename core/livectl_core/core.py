@@ -163,7 +163,7 @@ class ReqState:
                  "failed", "coef", "gain", "steer_gain", "rule_mode", "rule_scale", "hold", "stop", "force_next",
                  "events", "t0", "ctl_n", "finished", "forcing", "seen",
                  "loops", "plans_held", "adaptive_pending", "adaptive_rules", "adaptive", "force", "score",
-                 "sampled", "capture", "captured", "capbuf", "capture_steps", "ref_store", "ref_kl")
+                 "sampled", "capture", "captured", "capbuf", "capture_steps", "ref_store", "ref_kl", "gx")
 
     def __init__(self, key, prof, lc_id, armed, eos):
         self.key, self.prof, self.lc_id, self.armed, self.eos = key, prof, lc_id, armed, eos
@@ -196,6 +196,7 @@ class ReqState:
         self.capbuf = None
         self.capture_steps = None  # with lc_capture_steps: one packed capture per step (diagnostics)
         self.ref_store = self.ref_kl = None
+        self.gx = None             # graph mode: the profile whose bank slots this request keeps alive
 
     def summary(self, trace_from=None):
         p = self.prof
@@ -221,14 +222,16 @@ class ReqState:
 class _Group:
     __slots__ = ("prof", "states", "rows", "phase", "last_tok", "last_req", "slot_of_tok", "slot_of_req", "acc", "cnt",
                  "cnt_t", "M", "C", "Cn", "any_coef", "active", "same", "same_mask", "steer_gain", "gain_t", "n",
-                 "same_loop")
+                 "same_loop", "slots")
 
 
 class _Batch:
-    __slots__ = ("groups", "T", "T_pad", "R", "hit", "lp", "rowinfo", "cap")
+    __slots__ = ("groups", "T", "T_pad", "R", "hit", "lp", "rowinfo", "cap", "defer", "info")
 
 
 class Core:
+    mode = "eager"                 # python hooks, run on every forward pass (graph.py has the recorded-graph variant)
+
     def __init__(self, engine):
         self.engine = engine
         self.sites, self.site_index = [], {}
@@ -250,7 +253,7 @@ class Core:
         self._logit_ops = None
         self._st = None            # self-test state
         self.selftest_report = None
-        self.info = {"engine": engine, "pid": os.getpid()}
+        self.info = {"engine": engine, "pid": os.getpid(), "mode": self.mode}
         self.counters = {"passes": 0, "active_passes": 0, "hook_calls": 0, "active_hook_calls": 0, "unmapped": 0,
                          "forced_eos": 0, "failed": 0, "inject_adds": 0, "requests": 0, "controls": 0}
         self.lock = threading.RLock()
@@ -261,18 +264,7 @@ class Core:
         """Register the site hooks (and, with a layer adapter, the decoder-layer hooks used for looping)."""
         if self.installed:
             return self.info
-        names = [n for n, _ in model.named_modules()]
-        need_lm = any("language_model" in n for n in names)
-        seen = {}
-        for name, mod in model.named_modules():
-            m = SITE_RE.search(name)
-            if not m or (need_lm and "language_model" not in name):
-                continue
-            seen.setdefault((int(m.group(1)), SITE_NAME[m.group(2)]), (name, mod))
-        keys = sorted(seen, key=lambda k: (k[0], 0 if k[1] == "attn" else 1))
-        if not keys:
-            raise RuntimeError("livectl: no probe sites (layers.<n>.post_attention_layernorm / "
-                               "post_feedforward_layernorm) were found on this model")
+        keys, seen = self._find_sites(model)
         self.sites = keys
         self.site_index = {k: i for i, k in enumerate(keys)}
         for i, k in enumerate(keys):
@@ -286,6 +278,23 @@ class Core:
         self.info.update({"n_sites": len(keys), "n_layers": self.loop.n, "dtype": str(p.dtype), "device": str(p.device),
                           "model_class": type(model).__name__})
         return self.info
+
+    @staticmethod
+    def _find_sites(model):
+        """Probe sites of the model, in execution order: ([(layer, 'attn'|'mlp')], {key: (module name, module)})."""
+        names = [n for n, _ in model.named_modules()]
+        need_lm = any("language_model" in n for n in names)
+        seen = {}
+        for name, mod in model.named_modules():
+            m = SITE_RE.search(name)
+            if not m or (need_lm and "language_model" not in name):
+                continue
+            seen.setdefault((int(m.group(1)), SITE_NAME[m.group(2)]), (name, mod))
+        keys = sorted(seen, key=lambda k: (k[0], 0 if k[1] == "attn" else 1))
+        if not keys:
+            raise RuntimeError("livectl: no probe sites (layers.<n>.post_attention_layernorm / "
+                               "post_feedforward_layernorm) were found on this model")
+        return keys, seen
 
     def _make_hook(self, si):
         def hook(mod, inp, out):
@@ -357,6 +366,7 @@ class Core:
             mm["sites_observed"] = nobs
             p.monitors.append(mm)
         p.n_mon = len(p.monitors)
+        p.per_site, p.shas = per_site, shas      # kept for the graph controller (graph.py)
         p.mon_index = {m["name"]: i for i, m in enumerate(p.monitors)}
         p.any_steer_mon = any(m["action"] == "steer" and m["steer_scale"] for m in p.monitors)
         p.site_ops, p.watch_sites = {}, {}
@@ -397,6 +407,7 @@ class Core:
             vdef.append(float(v.get("scale", 0.0)))
             vmeta.append({"name": v["name"], "adapter": alias, "sites": len(ss), "scale": float(v.get("scale", 0.0))})
         p.n_vec = len(p.vec_names)
+        p.vec_rows = vec_sites                   # per vector: {site index: direction * unit (float32)}
         p.vec_index = {n: i for i, n in enumerate(p.vec_names)}
         p.vec_default = np.asarray(vdef, dtype=np.float32)
         p.vec_meta = vmeta
@@ -653,6 +664,10 @@ class Core:
             self.loop.release(plan)
         rs.plans_held = []
 
+    def observed(self, rs):
+        """Number of forward passes of this request that the controller has seen."""
+        return rs.steps
+
     def _fail(self, rs, code, msg):
         if rs.failed is None:
             rs.failed = {"code": code, "message": msg, "step": rs.steps}
@@ -729,39 +744,14 @@ class Core:
             g.same, g.same_mask, g.same_loop = [], {}, {}
             if p.any_steer_mon and any(rs.steer_gain != 1.0 for rs in g.states):
                 g.steer_gain = torch.tensor([rs.steer_gain for rs in g.states], device=dev, dtype=torch.float32)
-            nr = len(p.rules)
-            if nr:
-                act = np.zeros((n, nr), dtype=bool)
-                for i, rs in enumerate(g.states):
-                    for ri in range(nr):
-                        mode = rs.rule_mode.get(ri, "auto")
-                        if mode == "on":
-                            act[i, ri] = True
-                        elif mode == "auto" and rs.hold[ri] != 0:
-                            act[i, ri] = True
-                            if rs.hold[ri] > 0:
-                                rs.hold[ri] -= 1
-                g.active = act
+            same = self._rule_state(g)
             if p.n_vec:
-                Cn = np.zeros((n, p.n_vec), dtype=np.float32)
-                for i, rs in enumerate(g.states):
-                    cf = rs.coef.copy()
-                    for ri, r in enumerate(p.rules):
-                        if r["vec"] is not None and g.active[i, ri]:
-                            cf[r["vec"]] += rs.rule_scale.get(ri, r["signed"])
-                    Cn[i] = cf * np.float32(rs.gain)
-                g.Cn = Cn
-                g.any_coef = bool(np.any(Cn != 0))
-                g.C = torch.from_numpy(Cn).to(dev)
-                for ri in p.same_rules:
+                g.C = torch.from_numpy(g.Cn).to(dev)
+                for ri, elig in same:
                     r = p.rules[ri]
-                    elig = [(rs.rule_mode.get(ri, "auto") == "auto") and not g.active[i, ri]
-                            and g.phase[i] != "prefill_partial"
-                            and (r["phase"] == "any" or g.phase[i] == r["phase"]) for i, rs in enumerate(g.states)]
-                    if any(elig):
-                        sc = torch.tensor([rs.rule_scale.get(ri, r["signed"]) * rs.gain if ok else 0.0
-                                           for rs, ok in zip(g.states, elig)], device=dev, dtype=torch.float32)
-                        g.same.append([ri, p.vec_first_site[r["vec"]], sc, False])
+                    sc = torch.tensor([rs.rule_scale.get(ri, r["signed"]) * rs.gain if ok else 0.0
+                                       for rs, ok in zip(g.states, elig)], device=dev, dtype=torch.float32)
+                    g.same.append([ri, p.vec_first_site[r["vec"]], sc, False])
             if p.any_steer_mon or p.n_vec:
                 sot = torch.full((bt.T_pad,), n, device=dev, dtype=torch.long)
                 for i, (a, e) in enumerate(spans):
@@ -825,6 +815,45 @@ class Core:
         bt.lp = lp
         self.loop.begin(lp)
         self.batch = bt
+
+    def _rule_state(self, g):
+        """Host-side state of one profile group for the coming pass: which rules are on (forced by control, or
+        still held from an earlier step), the resulting vector coefficients per request, and for every
+        timing=same add/remove rule which requests may still decide in this pass.  Sets g.active, g.Cn,
+        g.any_coef and returns [(rule index, [eligible per request])]."""
+        p, n = g.prof, len(g.states)
+        nr = len(p.rules)
+        if nr:
+            act = np.zeros((n, nr), dtype=bool)
+            for i, rs in enumerate(g.states):
+                for ri in range(nr):
+                    mode = rs.rule_mode.get(ri, "auto")
+                    if mode == "on":
+                        act[i, ri] = True
+                    elif mode == "auto" and rs.hold[ri] != 0:
+                        act[i, ri] = True
+                        if rs.hold[ri] > 0:
+                            rs.hold[ri] -= 1
+            g.active = act
+        same = []
+        if p.n_vec:
+            Cn = np.zeros((n, p.n_vec), dtype=np.float32)
+            for i, rs in enumerate(g.states):
+                cf = rs.coef.copy()
+                for ri, r in enumerate(p.rules):
+                    if r["vec"] is not None and g.active[i, ri]:
+                        cf[r["vec"]] += rs.rule_scale.get(ri, r["signed"])
+                Cn[i] = cf * np.float32(rs.gain)
+            g.Cn = Cn
+            g.any_coef = bool(np.any(Cn != 0))
+            for ri in p.same_rules:
+                r = p.rules[ri]
+                elig = [(rs.rule_mode.get(ri, "auto") == "auto") and not g.active[i, ri]
+                        and g.phase[i] != "prefill_partial"
+                        and (r["phase"] == "any" or g.phase[i] == r["phase"]) for i, rs in enumerate(g.states)]
+                if any(elig):
+                    same.append((ri, elig))
+        return same
 
     def abort_pass(self):
         """The forward pass raised, or there is nothing to track: drop the pass state and restore KV bindings."""
@@ -1005,6 +1034,32 @@ class Core:
                                "virtual_layers": n}
         return fired
 
+    def _missing(self, bt, g):
+        """None when every site this profile needs was really computed in this pass, else the error text."""
+        p = g.prof
+        missing = len(p.required - bt.hit)
+        if missing:
+            return (f"livectl: probe hooks did not fire -- {len(p.required) - missing} of {len(p.required)} sites "
+                    f"were called in this step (is the engine running a compiled / CUDA-graph forward?)")
+        return None
+
+    def _collect(self, bt, g):
+        """Bring the numbers of this group to the host in one transfer:
+        [n, monitors (mean z) + (1 if conditional steering: number of sites injected) + same-rules that decided]."""
+        p = g.prof
+        parts = []
+        if p.n_mon:
+            parts.append(self._mean_z(g))
+        ninj = 0
+        if g.M:
+            parts.append(torch.stack(g.M, 0).sum(0)[:, None])
+            ninj = 1
+        sm_keys = sorted(g.same_mask)
+        for ri in sm_keys:
+            parts.append(g.same_mask[ri].float()[:, None])
+        host = torch.cat(parts, 1).cpu().numpy() if parts else None
+        return host, ninj, sm_keys
+
     def end_pass(self):
         """After the forward pass, before sampling.  Returns the rows whose token must be forced: [(row, eos)].
         Adapters call `apply_logits(logits)` next; it applies these and the scoring operations."""
@@ -1020,25 +1075,13 @@ class Core:
         for g in bt.groups:
             p = g.prof
             n = g.n
-            missing = len(p.required - bt.hit)
-            if missing:
-                msg = (f"livectl: probe hooks did not fire -- {len(p.required) - missing} of {len(p.required)} sites "
-                       f"were called in this step (is the engine running a compiled / CUDA-graph forward?)")
+            miss = self._missing(bt, g)
+            if miss:
                 for i, rs in enumerate(g.states):
-                    self._fail(rs, "livectl_hook_not_fired", msg)
+                    self._fail(rs, "livectl_hook_not_fired", miss)
                     forced.append((g.rows[i], rs.eos))
                 continue
-            parts = []
-            if p.n_mon:
-                parts.append(self._mean_z(g))
-            ninj = 0
-            if g.M:
-                parts.append(torch.stack(g.M, 0).sum(0)[:, None])
-                ninj = 1
-            sm_keys = sorted(g.same_mask)
-            for ri in sm_keys:
-                parts.append(g.same_mask[ri].float()[:, None])
-            host = torch.cat(parts, 1).cpu().numpy() if parts else None
+            host, ninj, sm_keys = self._collect(bt, g)
             for i, rs in enumerate(g.states):
                 if rs.failed is not None:
                     forced.append((g.rows[i], rs.eos))

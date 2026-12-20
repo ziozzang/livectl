@@ -4,9 +4,15 @@
 `sglang.srt.plugins` entry point.  SGLang calls `register()` once in every process (main, scheduler,
 detokenizer).  All method wrapping goes through SGLang's official `HookRegistry`; nothing is monkeypatched.
 
+Two controllers exist (see livectl_core.graph).  `Core` (Python hooks) is used when SGLang runs eagerly,
+`GraphCore` (tensor operations that become part of the recording) when it captures CUDA graphs for prefill or
+decode -- its default.  LIVECTL_MODE=eager|graph overrides.
+
   scheduler process (holds the model; one per rank)
     Scheduler.handle_generate_request  BEFORE  read custom_params; force the cache namespace (extra_key)
-    ModelRunner.forward                AROUND  install hooks + self-test on the first pass; map token rows to
+    ModelRunner.init_cuda_graphs       BEFORE  graph mode: install the hooks before anything is captured
+    ModelRunner.forward                AROUND  eager mode: install hooks on the first pass; self-test on the
+                                               first prefill and the first decode pass; map token rows to
                                                requests; close the pass
     ModelRunner.sample                 AROUND  score / force logits
     Scheduler.process_batch_result     BEFORE  turn failures (hooks not fired, unknown profile) into aborted
@@ -28,6 +34,7 @@ from http import HTTPStatus
 from livectl_core import compat as _compat
 from livectl_core.core import K_ID, K_PROFILE, REQUEST_KEYS, Core, SelfTestError, cache_namespace, \
     wants_unique_namespace
+from livectl_core.graph import GraphCore, want_graph
 
 from .compat import SYMBOLS, TESTED
 
@@ -63,16 +70,55 @@ def _before_generate(self, recv_req, *args, **kwargs):
     return None
 
 
+def _engine_records(sa):
+    """True when SGLang captures CUDA graphs for prefill or decode (its default), i.e. Python hooks would not run
+    on replay.  Only "both phases explicitly disabled" counts as eager."""
+    if sa is None:
+        return True
+    if getattr(sa, "disable_cuda_graph", False):
+        return False
+    dec = str(getattr(sa, "cuda_graph_backend_decode", None)).lower()
+    pre = str(getattr(sa, "cuda_graph_backend_prefill", None)).lower()
+    return not (dec == "disabled" and pre == "disabled")
+
+
+def _max_token_rows(runner, sa):
+    """Upper bound of token rows in one forward pass (prefill batch or decode batch)."""
+    vals = [getattr(sa, k, None) for k in ("max_prefill_tokens", "chunked_prefill_size", "max_running_requests")]
+    vals.append(getattr(runner, "max_running_requests", None))
+    return max([int(v) for v in vals if isinstance(v, int) and v > 0] + [4096]) + 4096
+
+
 def _install(runner):
-    from .layers import SglLayers
+    global CORE
     # A failure here must stop the scheduler: without hooks every profile would be silently ignored.
-    info = CORE.install(runner.model, SglLayers(runner.model, runner))
     sa = getattr(runner, "server_args", None)
+    records = _engine_records(sa)
+    if want_graph(records):
+        old, CORE = CORE, GraphCore("sglang")
+        CORE.info.update({k: v for k, v in old.info.items() if k != "mode"})
+        # SGLang's torch.compile based backend ("tc_piecewise") traces the hook; the others execute it while
+        # capturing
+        backends = str(getattr(sa, "cuda_graph_backend_decode", "")) + str(getattr(sa, "cuda_graph_backend_prefill", ""))
+        info = CORE.install(runner.model, max_tokens=_max_token_rows(runner, sa),
+                            compiled="piecewise" in backends.lower())
+    else:
+        from .layers import SglLayers
+        info = CORE.install(runner.model, SglLayers(runner.model, runner))
     CORE.info.update({"cuda_graph_decode": str(getattr(sa, "cuda_graph_backend_decode", None)),
                       "cuda_graph_prefill": str(getattr(sa, "cuda_graph_backend_prefill", None)),
-                      "compat": _ST["report"]})
-    log.info("livectl: hooks installed on %d sites and %d decoder layers (%s)", info.get("n_sites", 0),
-             info.get("n_layers", 0), info.get("model_class"))
+                      "engine_records": records, "compat": _ST["report"]})
+    log.info("livectl: %s-mode hooks installed on %d sites and %d decoder layers (%s)%s", CORE.mode,
+             info.get("n_sites", 0), info.get("n_layers", 0), info.get("model_class"),
+             " " + json.dumps(info["graph"]) if "graph" in info else "")
+
+
+def _before_init_graphs(self, *args, **kwargs):
+    """Graph mode: the recorded operations must be on the model before SGLang captures its CUDA graphs.
+    (Eager mode keeps installing on the first forward pass, when the KV pools the layer loops need exist.)"""
+    if not CORE.installed and want_graph(_engine_records(getattr(self, "server_args", None))):
+        _install(self)
+    return None
 
 
 def _selftest(orig, runner, forward_batch, a, kw):
@@ -158,7 +204,7 @@ def _before_result(self, batch, result, *a, **kw):
         for req in batch.reqs:
             rs = CORE.req.get(req.rid)
             if rs is not None and rs.prof is not None and rs.failed is None:
-                if rs.steps <= rs.seen:
+                if CORE.observed(rs) <= rs.seen:
                     CORE._fail(rs, "livectl_hook_not_fired",
                                "livectl: the forward pass of this request was not observed")
                 rs.seen += 1
@@ -304,6 +350,7 @@ def register():
         HookRegistry.register(S + "process_batch_result", _before_result, HookType.BEFORE)
         HookRegistry.register(S + "process_batch_result", _after_result, HookType.AFTER)
         HookRegistry.register(S + "handle_rpc_request", _around_rpc, HookType.AROUND)
+        HookRegistry.register(M + "init_cuda_graphs", _before_init_graphs, HookType.BEFORE)
         HookRegistry.register(M + "forward", _around_forward, HookType.AROUND)
         HookRegistry.register(M + "sample", _around_sample, HookType.AROUND)
         _ST["registered"] = True

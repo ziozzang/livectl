@@ -11,8 +11,13 @@ Those points do not expose the forward pass itself, so the methods below are wra
 called; nothing is replaced).  Each wrap exists for the reason given, is checked against the running vLLM in
 compat.py before it is applied, and is listed in the README so a vLLM upgrade can be reviewed against it.
 
+Two controllers exist (see livectl_core.graph).  Which one is used is decided when the model is loaded:
+`Core` (Python hooks) when vLLM runs eagerly, `GraphCore` (tensor operations that become part of the recording)
+when vLLM compiles the model or captures CUDA graphs -- its default.  LIVECTL_MODE=eager|graph overrides.
+
   worker process (holds the model)
-    GPUModelRunner.load_model       install forward hooks once the model exists        (no public "model loaded" hook)
+    GPUModelRunner.load_model       install forward hooks once the model exists, i.e. before vLLM compiles or
+                                    captures anything                                  (no public "model loaded" hook)
     GPUModelRunner.add_requests     read the request's vllm_xargs                      (no per-request worker hook)
     GPUModelRunner.prepare_inputs   learn which token rows belong to which request     (not otherwise observable)
     GPUModelRunner.sample           close the pass; score / force logits               (logits processors are per
@@ -26,6 +31,10 @@ compat.py before it is applied, and is listed in the README so a vLLM upgrade ca
     EngineCore.collective_rpc          mirror "profile -> content hash" for that namespace
     Scheduler.update_from_output       report worker-side failures (hooks not fired, unknown profile) as request
                                        errors and end requests stopped by a rule
+  compile cache (graph mode only)
+    vllm.compilation.caching.aot_compile_hash_factors   add a marker to the cache key, so a compiled artifact
+                                    made without the recorded livectl operations is never loaded with them
+                                    expected, and vice versa
 """
 import json
 import logging
@@ -33,6 +42,7 @@ import logging
 from livectl_core.compat import selftest_mode
 from livectl_core.core import K_CONTROL, K_ID, K_PROFILE, REQUEST_KEYS, Core, SelfTestError, cache_namespace, \
     wants_unique_namespace
+from livectl_core.graph import GraphCore, want_graph
 
 from .compat import INPUT_BATCH_FIELDS
 
@@ -44,7 +54,7 @@ _MIRROR = {}          # engine core: profile name -> {"digest", "unique"}
 _LC_REQS = set()      # engine core: ids of live requests that carry livectl options
 _ACKED = set()        # those the worker reported as attached
 _ENGINE = [None]
-_DONE = {"runner": False, "worker": False, "core": False, "sched": False}
+_DONE = {"runner": False, "worker": False, "core": False, "sched": False, "cache": False}
 _CHECKED = {"batch": False}
 
 
@@ -98,14 +108,23 @@ def _patch_runner():
     o_load, o_add, o_prep, o_sample, o_remove = R.load_model, R.add_requests, R.prepare_inputs, R.sample, R._remove_request
 
     def load_model(self, *a, **kw):
+        global CORE
         r = o_load(self, *a, **kw)
         # A failure here must stop the engine: without hooks every profile would be silently ignored.
-        info = CORE.install(self.model, VllmLayers(self.model))
         cc = getattr(getattr(self, "vllm_config", None), "compilation_config", None)
+        records = _engine_records(cc)
+        if want_graph(records):
+            # the hooks must be in place before vLLM compiles the model and captures CUDA graphs (warm-up)
+            old, CORE = CORE, GraphCore("vllm")
+            CORE.info.update({k: v for k, v in old.info.items() if k not in ("mode",)})
+            info = CORE.install(self.model, max_tokens=int(self.max_num_tokens), compiled=_engine_compiles(cc))
+        else:
+            info = CORE.install(self.model, VllmLayers(self.model))
         CORE.info.update({"compile_mode": str(getattr(cc, "mode", None)),
-                          "cudagraph_mode": str(getattr(cc, "cudagraph_mode", None))})
-        log.info("livectl: hooks installed on %d sites and %d decoder layers (%s)", info.get("n_sites", 0),
-                 info.get("n_layers", 0), info.get("model_class"))
+                          "cudagraph_mode": str(getattr(cc, "cudagraph_mode", None)), "engine_records": records})
+        log.info("livectl: %s-mode hooks installed on %d sites and %d decoder layers (%s)%s", CORE.mode,
+                 info.get("n_sites", 0), info.get("n_layers", 0), info.get("model_class"),
+                 " " + json.dumps(info["graph"]) if "graph" in info else "")
         return r
 
     def add_requests(self, scheduler_output):
@@ -170,17 +189,29 @@ def _patch_worker():
         mode = selftest_mode()
         if mode != "off":
             runner = self.model_runner
-
-            def run():
-                runner._dummy_run(8, skip_eplb=True)
-            try:
-                rep = CORE.selftest(run)
-                log.info("livectl: self-test passed %s", json.dumps(rep))
-            except SelfTestError as e:
-                CORE.abort_pass()
-                if mode == "strict":
-                    raise
-                log.error("%s", e)
+            # (label, tokens, uniform decode).  In graph mode both kinds of recording are exercised: a batch of
+            # one-token decodes replays the FULL CUDA graph; a batch whose requests have different token counts
+            # (vLLM's dummy batch becomes one as soon as it has more tokens than request slots) takes the
+            # compiled / PIECEWISE path.
+            kinds = [("forward", 8, False)]
+            if CORE.mode == "graph":
+                kinds = [("decode", 4, True)]
+                n_mixed = min(int(runner.max_num_reqs) + 8, int(runner.max_num_tokens))
+                if n_mixed > int(runner.max_num_reqs):
+                    kinds.append(("mixed", n_mixed, False))
+            for label, n, uniform in kinds:
+                def run(n=n, uniform=uniform):
+                    runner._dummy_run(n, skip_eplb=True, uniform_decode=uniform)
+                try:
+                    rep = CORE.selftest(run)
+                    CORE.info.setdefault("selftest_passes", {})[label] = True
+                    log.info("livectl: self-test passed (%s) %s", label, json.dumps(rep))
+                except SelfTestError as e:
+                    CORE.info.setdefault("selftest_passes", {})[label] = False
+                    CORE.abort_pass()
+                    if mode == "strict":
+                        raise
+                    log.error("%s", e)
         return r
 
     Worker.compile_or_warm_up_model = compile_or_warm_up_model
@@ -342,9 +373,43 @@ def _patch_scheduler():
     _DONE["sched"] = True
 
 
+def _engine_compiles(cc):
+    """True when vLLM traces the model with torch.compile."""
+    mode = getattr(cc, "mode", None)
+    return mode is not None and getattr(mode, "name", str(mode)) not in ("NONE", "0")
+
+
+def _engine_records(cc):
+    """True when vLLM compiles the model or captures CUDA graphs (its default), i.e. Python hooks would not run."""
+    if cc is None:
+        return False
+    cg = getattr(cc, "cudagraph_mode", None)
+    graphs = cg is not None and getattr(cg, "name", str(cg)) != "NONE"
+    return bool(_engine_compiles(cc) or graphs)
+
+
+def _patch_compile_cache():
+    """vLLM keys its compile cache by environment and configuration, not by the hooks present on the model.
+    Without a marker, an artifact compiled with the recorded livectl operations would be loaded by a server
+    started without the plugin (and the other way round)."""
+    if _DONE["cache"]:
+        return
+    from vllm.compilation import caching
+    o_factors = caching.aot_compile_hash_factors
+
+    def aot_compile_hash_factors(vllm_config):
+        factors = o_factors(vllm_config)
+        if CORE.mode == "graph" and CORE.cfg is not None:
+            factors = list(factors) + [CORE.cfg.marker()]
+        return factors
+
+    caching.aot_compile_hash_factors = aot_compile_hash_factors
+    _DONE["cache"] = True
+
+
 def apply_all():
     errs = []
-    for fn in (_patch_runner, _patch_worker, _patch_core, _patch_scheduler):
+    for fn in (_patch_runner, _patch_worker, _patch_core, _patch_scheduler, _patch_compile_cache):
         try:
             fn()
         except Exception as e:

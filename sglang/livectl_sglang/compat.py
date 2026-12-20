@@ -15,6 +15,7 @@ SYMBOLS = [
     Sym(S + ".process_batch_result", ("batch", "result"), "turn failures / stops into request results"),
     Sym(S + ".handle_rpc_request", ("recv_req",), "control calls (RpcReqInput method='livectl')"),
     Sym(M + ".forward", ("forward_batch",), "map token rows to requests around the forward pass"),
+    Sym(M + ".init_cuda_graphs", why="graph mode: install the recorded operations before capture"),
     Sym(M + ".sample", ("logits_output", "forward_batch"), "score / force logits before sampling"),
     Sym("sglang.srt.managers.io_struct:RpcReqInput"),
     Sym("sglang.srt.managers.io_struct:RpcReqOutput"),

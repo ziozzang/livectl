@@ -20,7 +20,8 @@ All runs: Gemma 4 E4B (`google/gemma-4-E4B-it`, bf16), one NVIDIA A100 40 GB, ea
 | `lp_feat.py batch` — non-looping rows of a mixed batch bit-identical | 4/4 | not run | 4/4 | not run |
 | comparison with mlxcel (texts, next-token distribution, adaptive decisions, loop_optimize) | done | not run | done | not run |
 | probe / steering / live-control regression (closed-loop rules, live control + SSE, hot attach, KV separation 14/14) | same as before the refactor | same | same | same |
-| default (compiled / CUDA-graph) mode | start-up refused by the self-test; with `LIVECTL_SELFTEST=warn` loop requests get HTTP 500 | start-up refused | start-up refused; HTTP 500 with `warn` | start-up refused |
+| the same regression after graph mode was added (0.3.0), eager mode: closed-loop outputs of 8 conditions x 24 prompts vs the earlier record | identical (tokens and log-probs 192/192) | not run | identical (192/192) | not run |
+| default (compiled / CUDA-graph) mode | **graph mode** (see below) | eager controller only: start-up refused by the self-test | **graph mode** (see below) | eager controller only: start-up refused |
 | what broke | — | — | — | two things, both fixed (below) |
 
 What broke on SGLang 1.0.0, and how it is handled now:
@@ -36,6 +37,52 @@ What broke on SGLang 1.0.0, and how it is handled now:
 Supported range in code: vLLM `>=0.34.0,<0.36.0`, SGLang `>=1.0.0,<1.1.0`. Outside the range the plugin stops with
 `IncompatibleEngine`; with `LIVECTL_ALLOW_UNTESTED=1` it starts if every symbol check passes (run the tests before
 trusting it).
+
+## Graph mode (the engines' default configuration)
+
+Tested on vLLM 0.35.0 (torch.compile + `FULL_AND_PIECEWISE` CUDA graphs, AOT compile cache) and SGLang 1.0.1
+(`breakable` prefill graphs, `full` decode graphs), Gemma 4 E4B, one A100. vLLM 0.34.0 and SGLang 1.0.0 were not
+run in graph mode.
+
+| check | vLLM 0.35.0 | SGLang 1.0.1 |
+|---|---|---|
+| start-up self-test through the recorded path | pass (decode-only batch and mixed batch) | pass (first prefill pass and first decode pass) |
+| restart from the engine's compile cache | pass: artifact loaded, self-test passes, outputs bit-identical to the start that compiled | not applicable (graphs are captured at every start) |
+| `tests/test_graph_unit.py` (no engine: Python hooks vs recorded operations, CUDA-graph replay, torch.compile) | 11 tests pass | 11 tests pass |
+| block decisions vs mlxcel (3 monitors x 8 thresholds x 24 prompts) | 576/576 agree (252 blocked on both sides) | 576/576 (252) |
+| per-token probe values vs the eager controller (same token history) | r = 0.99998, max difference 0.008; decisions at threshold 0.6: 2112/2112 | r = 0.999998, max 0.002; 2535/2535 |
+| closed-loop rules: first changed step = first injected step; untriggered requests identical to the plain run | 97/97; 47/47 | 97/97; 47/47 |
+| live control acts exactly at the acknowledged step (6 cases), stop | 6/6, stops | 6/6, stops |
+| register / replace / remove on a running server (7 steps; a running request keeps its profile) | pass | pass |
+| per-profile cache namespace with the prefix cache on (14 steps) | 14/14 | 14/14 |
+| mixed batch: rows without a profile identical to an all-plain batch | 12/12 (offline engine) | 12/12 |
+| refusals (loops, unrecorded decision site, level too low, full bank, row overflow) are explicit errors | all | all |
+| requests without a profile vs a server without the plugin (24 prompts, top-20 log-probs of every step) | level `probe`: bit-identical; `steer` / `full`: not bit-identical (first-token log-prob difference: mean 0.08, max 0.44; same 40-token text for 17/24) | bit-identical at every level |
+
+What graph mode relies on, beyond the eager-mode list below:
+
+| assumption | where it comes from | if it breaks |
+|---|---|---|
+| forward hooks registered on the site modules before the engine records are part of the recording (vLLM: traced by torch.compile; SGLang: executed during CUDA-graph capture) | PyTorch | self-test fails at start-up (counter does not advance) |
+| buffers registered on the site modules are graph *inputs* whose contents are read at replay time, and in-place writes to them (`copy_`, `add_` on whole tensors) are kept | torch.compile / AOTAutograd input-mutation handling; CUDA graphs replay on the captured addresses | self-test fails (stash not written) or the per-pass counter check fails the request |
+| the site output is a 2-D `[token rows, hidden]` tensor whose first rows are the engine's real token rows in request order; padding rows follow | vLLM `GPUModelRunner.prepare_inputs` (`query_start_loc_np`), SGLang `ForwardBatch` (`extend_seq_lens`, decode: one row per request) | probe values of a request would come from another row: caught by the comparison tests, not by a start-up check |
+| vLLM: `GPUModelRunner.load_model` returns before the first compiled call; `_dummy_run(num_tokens, uniform_decode=)` exercises the FULL graph (uniform one-token batch) and the PIECEWISE path (more tokens than request slots) | `vllm/v1/worker/gpu/model_runner.py` | hooks too late → self-test fails; self-test would exercise one path only |
+| vLLM: `vllm.compilation.caching.aot_compile_hash_factors(vllm_config)` feeds the AOT compile-cache key (wrapped to append a marker of what is recorded) | `vllm/compilation/decorators.py` | symbol check at load; without the marker an artifact compiled *without* the operations could be loaded — then the self-test fails |
+| SGLang: `ModelRunner.init_cuda_graphs` runs after the model is loaded and before any graph is captured (hooked `BEFORE`) | `sglang/srt/model_executor/model_runner.py` | hooks too late → self-test fails |
+| at most `max_tokens` token rows per pass (vLLM `max_num_batched_tokens`; SGLang `max(max_prefill_tokens, chunked_prefill_size, max_running_requests) + 4096`) | engine configuration | a larger pass is left unsteered by the recording and its profile requests fail with an error |
+
+Known engine-specific effects:
+
+* **vLLM compiles the plugin's operations together with the model.** The first start after installing the plugin
+  (or after changing `LIVECTL_GRAPH_*`) compiles from scratch; a start from the compile cache is as fast as
+  without the plugin.
+* **Numerics.** On SGLang a pass in the neutral state is bit-identical to the engine without the plugin. On vLLM
+  this holds at level `probe` only. From level `steer` on, the compiler fuses the (zero) steering sum into the
+  model's kernels; that changes where intermediate values are rounded to the model's 16-bit type, so outputs of
+  requests *without* a profile differ at rounding level from a server without the plugin. Measured on the first
+  generated token: log-prob difference mean 0.08 (max 0.44), KL 0.0008 — for comparison, vLLM's own eager and
+  compiled modes differ by 0.09 (max 0.61), KL 0.0016, and two starts of the same configuration are
+  bit-identical. Within one server the outputs are reproducible and do not depend on other requests' profiles.
 
 ## Start-up checks
 
@@ -67,7 +114,8 @@ Wrapped methods (all in `vllm/livectl_vllm/patches.py`; the original is always c
 | `GPUModelRunner.prepare_inputs` | request ↔ token-row mapping from the returned input batch (`req_ids`, `query_start_loc_np`, `is_prefilling_np`, `num_computed_prefill_tokens_np`, `num_scheduled_tokens`, `prefill_len_np`, `num_tokens`, `num_tokens_after_padding`, `num_reqs`) |
 | `GPUModelRunner.sample(hidden_states, input_batch, grammar_output)` and `GPUModelRunner.sampler(logits, ...)` | close the pass; scores and forced tokens on the logits |
 | `GPUModelRunner._remove_request(req_id)` | drop request state |
-| `GPUModelRunner._dummy_run(num_tokens, skip_eplb=)` | self-test forward pass |
+| `GPUModelRunner._dummy_run(num_tokens, skip_eplb=, uniform_decode=)`, `.max_num_tokens`, `.max_num_reqs` | self-test forward passes; buffer sizes in graph mode |
+| `vllm.compilation.caching.aot_compile_hash_factors(vllm_config)` | graph mode: marker in the compile-cache key |
 | `vllm.v1.worker.gpu_worker.Worker.compile_or_warm_up_model` | run the self-test after warm-up |
 | `vllm.v1.engine.core.EngineCore.preprocess_add_request(request)` | force `request.cache_salt`, drop `request.block_hashes` |
 | `EngineCore.collective_rpc(method, timeout, args, kwargs)` | mirror profile digests |
@@ -93,7 +141,8 @@ hook), `sampling_params.custom_params`, request `extra_key`, `RpcReqInput`, and 
 | `sglang.srt.managers.scheduler.Scheduler.handle_generate_request(recv_req)` (BEFORE) | read `custom_params`, force `extra_key` |
 | `Scheduler.process_batch_result(batch, result)` (BEFORE / AFTER) | abort failed requests (`FINISH_ABORT`, `FINISH_MATCHED_STR`), clean up |
 | `Scheduler.handle_rpc_request(recv_req)` (AROUND) | control calls (`RpcReqInput` / `RpcReqOutput`) |
-| `sglang.srt.model_executor.model_runner.ModelRunner.forward(forward_batch)` (AROUND) | install, self-test, request ↔ row mapping (`rids`, `forward_mode`, `extend_seq_lens_cpu`, `extend_prefix_lens_cpu`) |
+| `sglang.srt.model_executor.model_runner.ModelRunner.forward(forward_batch)` (AROUND) | install (eager mode), self-test, request ↔ row mapping (`rids`, `forward_mode`, `extend_seq_lens_cpu`, `extend_prefix_lens_cpu`) |
+| `ModelRunner.init_cuda_graphs` (BEFORE), `server_args.cuda_graph_backend_decode` / `_prefill`, `.disable_cuda_graph`, `.max_prefill_tokens`, `.chunked_prefill_size`, `.max_running_requests` | graph mode: install before capture; choose the mode; size the buffers |
 | `ModelRunner.sample(logits_output, forward_batch)` (AROUND) | scores and forced tokens on `next_token_logits` |
 | `sglang.srt.entrypoints.http_server.app`, `get_global_state().tokenizer_manager` | HTTP routes |
 | control transport, SGLang >= 1.0.1: `tokenizer_manager.rpc_communicator` (what `TokenizerManager.collective_rpc` uses) | send `RpcReqInput(method="livectl")` to every scheduler |
@@ -118,11 +167,11 @@ layer `i + 1` at the end of layer `i`; fixed in its v0.10.3 by taking the next *
 | engine path | cross-layer fusion? | effect on loops |
 |---|---|---|
 | vLLM Gemma 4, eager | none: each layer applies its own four norms; `residual` is not carried between layers | safe |
-| vLLM compiled / CUDA-graph mode | the whole stack is one traced graph | hooks do not run → self-test fails, requests error |
+| vLLM compiled / CUDA-graph mode | the whole stack is one traced graph | layer loops are refused (graph mode has no loops); with the eager controller forced, hooks do not run → self-test fails |
 | SGLang Gemma 4, eager, regular path | norm fusions exist (`gemma_qkv_rmsnorm`, `gemma_fused_add_rmsnorm`, `gemma_rmsnorm_residual_scalar`) but each uses the norms of the layer being executed; every layer writes the full residual stream at its exit | safe, with two consequences handled by the adapter: the stream object must be re-written through the accessor, and inputs are mutated in place |
 | SGLang `SGLANG_GEMMA4_AR_FUSION=1` (`Gemma4TextModel._forward_ar_fusion`) | **yes** — the end of layer `idx` is fused with `layers[idx + 1].input_layernorm`, and decoder-layer modules are not called at all | not supported: layer hooks do not fire, so the self-test / per-pass check turns it into an error. (SGLang itself disables this path for models with per-layer embeddings such as E4B, and for TP = 1 quantisation layouts it does not match.) |
 | SGLang models without per-layer embeddings | `post_feedforward_layernorm` is folded into `gemma_rmsnorm_residual_scalar`, so the `mlp` probe site module is never called | probes on `mlp` sites are reported as "hooks did not fire" (an error, not a silent miss) |
-| SGLang CUDA-graph mode | graph replay | hooks do not run → self-test fails, requests error |
+| SGLang CUDA-graph mode | graph replay | layer loops are refused (graph mode has no loops); with the eager controller forced, hooks do not run → self-test fails |
 
 Note: SGLang 1.0.1 ships its own `--training-free-loop` (arXiv:2605.23872). It is a server-wide setting (not per
 request), is not available for Gemma 4, uses a damped update rule, and keeps one KV entry per layer (iterations
