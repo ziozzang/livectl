@@ -1,0 +1,254 @@
+# Copyright 2026 Jioh Jung, Sungkyunkwan University
+# SPDX-License-Identifier: Apache-2.0
+"""
+`sglang.srt.plugins` entry point.  SGLang calls `register()` once in every process (main, scheduler,
+detokenizer).  All method wrapping goes through SGLang's official `HookRegistry`; nothing is monkeypatched.
+
+  scheduler process (holds the model; one per rank)
+    Scheduler.handle_generate_request  BEFORE  read custom_params; force the cache namespace (extra_key)
+    ModelRunner.forward                AROUND  install hooks + self-test on the first pass; map token rows to
+                                               requests; close the pass
+    ModelRunner.sample                 AROUND  score / force logits
+    Scheduler.process_batch_result     BEFORE  turn failures (hooks not fired, unknown profile) into aborted
+                                               requests; AFTER: drop finished requests
+    Scheduler.handle_rpc_request       AROUND  control calls (RpcReqInput method="livectl"), sent to every rank
+  main process (HTTP server)
+    /livectl/* routes on the FastAPI app (forwarded with tokenizer_manager.rpc_communicator)
+
+Request example:
+  POST /v1/completions {"prompt": "...", "custom_params": {"lc_profile": "joy_guard", "lc_id": "r1"}}
+"""
+import json
+import logging
+import multiprocessing
+import sys
+from http import HTTPStatus
+
+from livectl_core import compat as _compat
+from livectl_core.core import K_ID, K_PROFILE, REQUEST_KEYS, Core, SelfTestError, cache_namespace, \
+    wants_unique_namespace
+
+from .compat import SYMBOLS, TESTED
+
+log = logging.getLogger("livectl")
+RPC = "livectl"
+CORE = Core("sglang")
+_ST = {"registered": False, "routes": False, "selftest": False, "report": None}
+
+
+# -------------------------------------------------------------- scheduler side ----
+
+def _before_generate(self, recv_req, *args, **kwargs):
+    try:
+        sp = getattr(recv_req, "sampling_params", None)
+        cp = getattr(sp, "custom_params", None) or {}
+        name = cp.get(K_PROFILE)
+        prof = CORE.profiles.get(name) if name else None
+        unique = wants_unique_namespace(cp, bool(prof is not None and prof.unique_ns))
+        new = cache_namespace(name, prof.digest if prof is not None else None,
+                              recv_req.rid if unique else None, recv_req.extra_key)
+        if new != recv_req.extra_key:
+            recv_req.extra_key = new
+        if any(cp.get(k) is not None for k in REQUEST_KEYS):
+            eos = getattr(getattr(self, "tokenizer", None), "eos_token_id", None)
+            if eos is None:
+                ids = getattr(getattr(self, "model_config", None), "hf_eos_token_id", None)
+                eos = min(ids) if ids else 1
+            CORE.add_request(recv_req.rid, cp, eos=int(eos))
+    except Exception:
+        log.exception("livectl: could not attach the request")
+        raise
+    return None
+
+
+def _install(runner):
+    from .layers import SglLayers
+    # A failure here must stop the scheduler: without hooks every profile would be silently ignored.
+    info = CORE.install(runner.model, SglLayers(runner.model, runner))
+    sa = getattr(runner, "server_args", None)
+    CORE.info.update({"cuda_graph_decode": str(getattr(sa, "cuda_graph_backend_decode", None)),
+                      "cuda_graph_prefill": str(getattr(sa, "cuda_graph_backend_prefill", None)),
+                      "compat": _ST["report"]})
+    log.info("livectl: hooks installed on %d sites and %d decoder layers (%s)", info.get("n_sites", 0),
+             info.get("n_layers", 0), info.get("model_class"))
+
+
+def _selftest(orig, runner, forward_batch, a, kw):
+    """Runs on the first forward pass (SGLang's start-up warm-up request): the same batch is run three more
+    times -- plain, lightly steered, with a small layer loop -- before the real pass, which then rewrites the
+    KV entries.  A failure raises inside the scheduler, so the server does not come up."""
+    _ST["selftest"] = True
+    mode = _compat.selftest_mode()
+    if mode == "off":
+        return
+    try:
+        rep = CORE.selftest(lambda: orig(runner, forward_batch, *a, **kw))
+        log.info("livectl: self-test passed %s", json.dumps(rep))
+    except SelfTestError as e:
+        CORE.abort_pass()
+        if mode == "strict":
+            raise
+        log.error("%s", e)
+
+
+def _around_forward(orig, self, forward_batch, *a, **kw):
+    if not CORE.installed:
+        _install(self)
+    if not _ST["selftest"]:
+        _selftest(orig, self, forward_batch, a, kw)
+    active = False
+    if CORE.req:
+        rids = getattr(forward_batch, "rids", None) or []
+        if any(r in CORE.req for r in rids):
+            decode = forward_batch.forward_mode.is_decode()
+            pfx = None
+            if decode:
+                ends = list(range(1, len(rids) + 1))
+            else:
+                lens = getattr(forward_batch, "extend_seq_lens_cpu", None)
+                if lens is None:
+                    lens = forward_batch.extend_seq_lens.tolist()
+                ends, o = [], 0
+                for n in lens:
+                    o += int(n)
+                    ends.append(o)
+                pfx = getattr(forward_batch, "extend_prefix_lens_cpu", None)
+                if pfx is None and getattr(forward_batch, "extend_prefix_lens", None) is not None:
+                    pfx = forward_batch.extend_prefix_lens.tolist()
+            T = ends[-1] if ends else 0
+            rows, s = [], 0
+            for i, r in enumerate(rids):
+                if r in CORE.req:
+                    rows.append((r, i, s, ends[i], "decode" if decode else "prefill",
+                                 int(pfx[i]) if pfx is not None else 0))
+                s = ends[i]
+            CORE.begin_pass(rows, T, T, len(rids))
+            active = CORE.batch is not None
+    if not active:
+        if CORE.batch is not None or CORE.loop.lp is not None:
+            CORE.abort_pass()
+        return orig(self, forward_batch, *a, **kw)
+    try:
+        out = orig(self, forward_batch, *a, **kw)
+    except BaseException:
+        CORE.abort_pass()
+        raise
+    CORE.end_pass()
+    return out
+
+
+def _around_sample(orig, self, logits_output, forward_batch, *a, **kw):
+    if CORE.has_logit_ops:
+        CORE.apply_logits(logits_output.next_token_logits)
+    return orig(self, logits_output, forward_batch, *a, **kw)
+
+
+def _before_result(self, batch, result, *a, **kw):
+    if CORE.req:
+        # a result of this request was produced but we never saw its forward pass (the wrap did not run): fail it
+        for req in batch.reqs:
+            rs = CORE.req.get(req.rid)
+            if rs is not None and rs.prof is not None and rs.failed is None:
+                if rs.steps <= rs.seen:
+                    CORE._fail(rs, "livectl_hook_not_fired",
+                               "livectl: the forward pass of this request was not observed")
+                rs.seen += 1
+    if CORE.failed or CORE.stops:
+        from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_MATCHED_STR
+        failed, stops = CORE.take_failed(), CORE.take_stops()
+        for req in batch.reqs:
+            f = failed.pop(req.rid, None)
+            if f is not None:
+                code, msg = f
+                st = HTTPStatus.BAD_REQUEST if code == "validation_error" else HTTPStatus.INTERNAL_SERVER_ERROR
+                req.request_finish(FINISH_ABORT(msg, st, code))
+                stops.pop(req.rid, None)
+                continue
+            by = stops.pop(req.rid, None)
+            if by is not None and not req.finished():
+                req.request_finish(FINISH_MATCHED_STR(matched="livectl:" + str(by)))   # shows up as matched_stop
+        CORE.failed.update(failed)        # requests not in this batch: next time
+        CORE.stops.update(stops)
+    return None
+
+
+def _after_result(result, self, batch, *a, **kw):
+    if CORE.req:
+        for req in batch.reqs:
+            if req.rid in CORE.req and req.finished():
+                CORE.finish_request(req.rid)
+    return None
+
+
+def _around_rpc(orig, self, recv_req, *a, **kw):
+    if getattr(recv_req, "method", None) != RPC:
+        return orig(self, recv_req, *a, **kw)
+    from sglang.srt.managers.io_struct import RpcReqOutput
+    try:
+        payload = json.loads((recv_req.parameters or {}).get("payload") or "{}")
+        out = CORE.handle(payload)
+    except Exception as e:
+        out = {"ok": False, "error": f"{type(e).__name__}: {e}"}
+    out["rank"] = getattr(self, "tp_rank", 0)
+    return RpcReqOutput(success=True, message=json.dumps(out, ensure_ascii=False))
+
+
+# ------------------------------------------------------------------ main side ----
+
+async def rpc_via_tokenizer_manager(tm, payload):
+    from sglang.srt.managers.io_struct import RpcReqInput
+    tm.auto_create_handle_loop()
+    res = await tm.rpc_communicator(RpcReqInput(method=RPC, parameters={"payload": json.dumps(payload, ensure_ascii=False)}))
+    out = []
+    for r in res:
+        try:
+            out.append(json.loads(r.message))
+        except Exception:
+            out.append({"ok": False, "error": f"unreadable worker answer: {str(r.message)[:200]}"})
+    return out
+
+
+def _add_routes():
+    if _ST["routes"]:
+        return
+    from livectl_core.http import build_router
+    from sglang.srt.entrypoints import http_server
+
+    async def rpc(payload):
+        return await rpc_via_tokenizer_manager(http_server.get_global_state().tokenizer_manager, payload)
+
+    http_server.app.include_router(build_router(rpc, "sglang"))
+    _ST["routes"] = True
+
+
+def _fatal(msg):
+    """SGLang logs an exception raised by a plugin and keeps starting -- the server would then run without livectl
+    and silently ignore every profile.  Exiting the process is the only way to make the problem stop the launch."""
+    log.critical("%s", msg)
+    print(msg, file=sys.stderr, flush=True)
+    raise SystemExit(msg)
+
+
+def register():
+    if not _ST["registered"]:
+        import sglang
+        try:
+            _ST["report"] = _compat.check("SGLang", sglang.__version__, TESTED, SYMBOLS)
+        except _compat.IncompatibleEngine as e:
+            _fatal(str(e))
+        log.info("livectl: SGLang %s accepted (%d internal symbols checked)", sglang.__version__, len(SYMBOLS))
+        from sglang.srt.plugins.hook_registry import HookRegistry, HookType
+        S = "sglang.srt.managers.scheduler.Scheduler."
+        M = "sglang.srt.model_executor.model_runner.ModelRunner."
+        HookRegistry.register(S + "handle_generate_request", _before_generate, HookType.BEFORE)
+        HookRegistry.register(S + "process_batch_result", _before_result, HookType.BEFORE)
+        HookRegistry.register(S + "process_batch_result", _after_result, HookType.AFTER)
+        HookRegistry.register(S + "handle_rpc_request", _around_rpc, HookType.AROUND)
+        HookRegistry.register(M + "forward", _around_forward, HookType.AROUND)
+        HookRegistry.register(M + "sample", _around_sample, HookType.AROUND)
+        _ST["registered"] = True
+    if multiprocessing.current_process().name == "MainProcess" or "sglang.srt.entrypoints.http_server" in sys.modules:
+        try:
+            _add_routes()
+        except Exception as e:          # without the routes no profile can be registered
+            _fatal(f"livectl: could not add the /livectl routes to the SGLang HTTP server ({type(e).__name__}: {e})")

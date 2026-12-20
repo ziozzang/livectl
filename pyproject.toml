@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+# Meta package: `pip install "livectl[vllm]"` or `pip install "livectl[sglang]"`.
+# The code lives in three distributions: core/ (livectl-core), vllm/ (livectl-vllm), sglang/ (livectl-sglang).
+[project]
+name = "livectl"
+version = "0.2.0"
+description = "Live activation probing, closed-loop steering and layer looping for vLLM and SGLang, as a plugin"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "Apache-2.0" }
+authors = [{ name = "Jioh Jung", email = "ziozzang@skku.edu" }]
+dependencies = ["livectl-core==0.2.0"]
+
+[project.optional-dependencies]
+vllm = ["livectl-vllm==0.2.0"]
+sglang = ["livectl-sglang==0.2.0"]
+
+[tool.setuptools]
+packages = []

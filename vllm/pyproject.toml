@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "livectl-vllm"
+version = "0.2.0"
+description = "vLLM adapter of livectl (plugin, no engine patches)"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "Apache-2.0" }
+authors = [{ name = "Jioh Jung", email = "ziozzang@skku.edu" }]
+# vLLM itself is deliberately not a dependency: install the plugin into the environment that already has the
+# vLLM you run.  The supported range is checked at start-up (see compat.md).
+dependencies = ["livectl-core==0.2.0"]
+
+[tool.setuptools]
+packages = ["livectl_vllm"]
+
+# general plugin: loaded in every vLLM process
+[project.entry-points."vllm.general_plugins"]
+livectl = "livectl_vllm.plugin:register"
+
+# endpoint plugin: adds /livectl/* to the API server (needs VLLM_PLUGINS=livectl)
+[project.entry-points."vllm.endpoint_plugins"]
+livectl = "livectl_vllm.http:endpoint"

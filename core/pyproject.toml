@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "livectl-core"
+version = "0.2.0"
+description = "Engine-independent core of livectl: live activation probing, closed-loop steering and layer looping"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "Apache-2.0" }
+authors = [{ name = "Jioh Jung", email = "ziozzang@skku.edu" }]
+dependencies = ["numpy", "torch"]
+
+[project.optional-dependencies]
+http = ["fastapi"]
+
+[tool.setuptools]
+packages = ["livectl_core"]

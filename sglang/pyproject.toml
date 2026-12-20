@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "livectl-sglang"
+version = "0.2.0"
+description = "SGLang adapter of livectl (plugin, no engine patches)"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "Apache-2.0" }
+authors = [{ name = "Jioh Jung", email = "ziozzang@skku.edu" }]
+# SGLang itself is deliberately not a dependency (see compat.md for the supported range).
+dependencies = ["livectl-core==0.2.0"]
+
+[tool.setuptools]
+packages = ["livectl_sglang"]
+
+[project.entry-points."sglang.srt.plugins"]
+livectl = "livectl_sglang.plugin:register"
