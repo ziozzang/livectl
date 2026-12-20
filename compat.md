@@ -9,7 +9,29 @@ symbol, and the plugin refuses to start when the running engine does not match (
 
 All runs: Gemma 4 E4B (`google/gemma-4-E4B-it`, bf16), one NVIDIA A100 40 GB, eager mode.
 
-RESULTS_TABLE
+| check | vLLM 0.35.0 | vLLM 0.34.0 | SGLang 1.0.1 | SGLang 1.0.0 |
+|---|---|---|---|---|
+| start-up version / symbol check | pass (19 symbols) | pass | pass (13 symbols) | pass |
+| start-up self-test, eager mode | pass | pass | pass (prefill + decode) | pass (prefill + decode) |
+| `lp_feat.py zero` — no-op loops bit-identical; loop requests never served from the prefix cache | 8/8 | 8/8 | 8/8 | 8/8 |
+| `lp_feat.py kvsem` — token-by-token decode vs one-step prefill (mean per-layer relative error; plain model 0.9%) | 0.9–2.4% | 0.9–2.4% | 0.9–2.1% | 0.9–2.1% |
+| `lp_feat.py adaptive` — fired == static loop, not fired == plain (bit-identical) | pass | pass | pass | pass |
+| `lp_feat.py dyn` — per-token pass count follows the rules | 184/184 | 184/184 | 184/184 | 184/184 |
+| `lp_feat.py batch` — non-looping rows of a mixed batch bit-identical | 4/4 | not run | 4/4 | not run |
+| comparison with mlxcel (texts, next-token distribution, adaptive decisions, loop_optimize) | done | not run | done | not run |
+| probe / steering / live-control regression (closed-loop rules, live control + SSE, hot attach, KV separation 14/14) | same as before the refactor | same | same | same |
+| default (compiled / CUDA-graph) mode | start-up refused by the self-test; with `LIVECTL_SELFTEST=warn` loop requests get HTTP 500 | start-up refused | start-up refused; HTTP 500 with `warn` | start-up refused |
+| what broke | — | — | — | two things, both fixed (below) |
+
+What broke on SGLang 1.0.0, and how it is handled now:
+
+1. **Control calls.** 1.0.0 has no `TokenizerManager.rpc_communicator` (added in 1.0.1), so every `/livectl/*`
+   route failed with HTTP 500 while generation itself worked. The adapter now detects the transport at load time:
+   the communicator on >= 1.0.1, the scheduler's ZMQ RPC address on 1.0.0, and it refuses to start when neither
+   exists.
+2. **Self-test coverage.** By default 1.0.0 runs prefill eagerly and only decode through a CUDA graph. A
+   self-test on the first forward pass alone therefore passed in default mode. The self-test now runs on the first
+   prefill pass *and* the first decode pass.
 
 Supported range in code: vLLM `>=0.34.0,<0.36.0`, SGLang `>=1.0.0,<1.1.0`. Outside the range the plugin stops with
 `IncompatibleEngine`; with `LIVECTL_ALLOW_UNTESTED=1` it starts if every symbol check passes (run the tests before
@@ -23,7 +45,7 @@ trusting it).
 | every listed internal symbol exists with the expected parameters | plugin load | same |
 | model layout: probe sites `layers.<n>.post_attention_layernorm` / `post_feedforward_layernorm`, decoder layers `layers.<n>` with `self_attn.attn`, layer `forward` parameters | model load (vLLM) / first forward (SGLang) | exception, engine does not start |
 | input-batch fields (vLLM) | first pass with a livectl request | exception |
-| self-test: sites and layers called once and in order; steering changes later sites; a test loop re-runs its layers | vLLM: after warm-up. SGLang: first forward pass (launch warm-up request) | start-up fails (`LIVECTL_SELFTEST=warn` logs and continues, `off` skips) |
+| self-test: sites and layers called once and in order; steering changes later sites; a test loop re-runs its layers | vLLM: after warm-up. SGLang: first prefill pass and first decode pass (launch warm-up request) | start-up fails (`LIVECTL_SELFTEST=warn` logs and continues, `off` skips) |
 | per pass: all sites of the request's profile were called; decoder-layer hooks fired once each and in order | every forward pass with a livectl request | that request ends with HTTP 500 and no token |
 | a request that asked for livectl options was really attached by the worker | every scheduler step | that request ends with HTTP 500 |
 
@@ -73,7 +95,9 @@ hook), `sampling_params.custom_params`, request `extra_key`, `RpcReqInput`, and 
 | `Scheduler.handle_rpc_request(recv_req)` (AROUND) | control calls (`RpcReqInput` / `RpcReqOutput`) |
 | `sglang.srt.model_executor.model_runner.ModelRunner.forward(forward_batch)` (AROUND) | install, self-test, request ↔ row mapping (`rids`, `forward_mode`, `extend_seq_lens_cpu`, `extend_prefix_lens_cpu`) |
 | `ModelRunner.sample(logits_output, forward_batch)` (AROUND) | scores and forced tokens on `next_token_logits` |
-| `sglang.srt.entrypoints.http_server.app`, `get_global_state().tokenizer_manager.rpc_communicator` | HTTP routes |
+| `sglang.srt.entrypoints.http_server.app`, `get_global_state().tokenizer_manager` | HTTP routes |
+| control transport, SGLang >= 1.0.1: `tokenizer_manager.rpc_communicator` (what `TokenizerManager.collective_rpc` uses) | send `RpcReqInput(method="livectl")` to every scheduler |
+| control transport, SGLang 1.0.0: `TokenizerManager.init_ipc_channels(port_args)` (hooked to learn `port_args.rpc_ipc_name`), `io_struct.sock_send` / `sock_recv`, `utils.network.get_zmq_socket` | 1.0.0 has no RPC communicator in the tokenizer manager; the plugin binds the scheduler's ZMQ RPC address itself (the channel `Engine.collective_rpc` uses). One scheduler answers, so control calls are single-scheduler only on 1.0.0 |
 
 Model internals used by layer loops (`sglang/livectl_sglang/layers.py`):
 

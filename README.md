@@ -67,8 +67,8 @@ At start-up the plugin
 2. **runs a self-test** on a real forward pass: every probe site and decoder layer must be called once and in
    order; a small steering at one site must change the later sites; a small test loop must re-run its layers and
    change what follows. If not, start-up fails. `LIVECTL_SELFTEST=warn` starts anyway (profile requests then
-   fail with HTTP 500), `off` skips the test. (On SGLang the self-test runs on the first forward pass, i.e. the
-   launch warm-up request.)
+   fail with HTTP 500), `off` skips the test. (On SGLang the self-test runs on the first prefill pass and the
+   first decode pass, i.e. during the launch warm-up request.)
 
 `GET /livectl/status` shows the result of both.
 
@@ -186,11 +186,16 @@ python tests/lp_feat.py vllm zero|kvsem|adaptive|dyn|speed|fail      # against a
 python tests/lp_feat.py vllm batch             # vLLM offline engine (fixed batch composition)
 ```
 
+The feature tests of the probing / steering / live-control part (closed-loop rules, hot attach, KV separation)
+are not in this repository yet; they are run from the original development tree as a regression.
+(`adaptive` and `dyn` need mlxcel direction files for one monitor: `LIVECTL_TEST_ADAPTERS`, `LIVECTL_TEST_MONITOR`.)
+
 ## Limits
 
 * Eager mode only (see Status). A graph-safe variant would have to express probes and loops as tensor
   operations inside the captured graph.
-* One GPU, one worker was tested. Tensor / pipeline / data parallel setups were not.
+* One GPU, one worker was tested. Tensor / pipeline / data parallel setups were not. On SGLang 1.0.0 control
+  calls reach a single scheduler only (see `compat.md`).
 * Layer loops need a model whose decoder layers are found as `layers.<n>` and called one after another with a
   per-layer argument list; only Gemma 4 (E4B) was tested. See `compat.md` for what the adapters assume.
 * `adaptive_loops` ports mlxcel's loop promotion only (not its temperature / adapter / patch actions) and needs

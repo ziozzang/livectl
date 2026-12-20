@@ -85,6 +85,15 @@ def stage_zero(c, ids, out):
         out[name] = {"identical": sum(rows_equal(a, b) for a, b in zip(base, r)), "of": len(ids)}
     r = ok_rows(c.gen(ids, n, logprobs=20, ignore_eos=True, extras={"lc_loops": LOOPS["mid4x2"]}), "loop")
     out["real_loop_differs"] = {"differ": sum(not rows_equal(a, b) for a, b in zip(base, r)), "of": len(ids)}
+    # a looping request never uses the prefix cache: the same prompt again is recomputed and comes out identical
+    long_ids = [ids[0] * 6]
+    a = ok_rows(c.gen(long_ids, 8, logprobs=20, ignore_eos=True, extras={"lc_loops": LOOPS["mid4x2"]}), "loop 1st")[0]
+    b = ok_rows(c.gen(long_ids, 8, logprobs=20, ignore_eos=True, extras={"lc_loops": LOOPS["mid4x2"]}), "loop 2nd")[0]
+    p1 = ok_rows(c.gen(long_ids, 8, logprobs=20, ignore_eos=True), "plain 1st")[0]
+    p2 = ok_rows(c.gen(long_ids, 8, logprobs=20, ignore_eos=True), "plain 2nd")[0]
+    out["prefix_cache"] = {"prompt_tokens": len(long_ids[0]), "loop_cached_tokens": [a.get("cached_tokens"), b.get("cached_tokens")],
+                           "loop_repeat_identical": rows_equal(a, b),
+                           "plain_cached_tokens": [p1.get("cached_tokens"), p2.get("cached_tokens")]}
     st = c.status()["workers"][0]
     out["status_loops"] = st.get("loops")
 

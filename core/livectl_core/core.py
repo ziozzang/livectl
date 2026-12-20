@@ -433,6 +433,9 @@ class Core:
             blocks = [b for b in blocks if b["repeats"] > 1]
             p.adaptive.append({"monitor": a["monitor"], "mon": p.mon_index[a["monitor"]],
                                "min_score": a.get("min_score"), "max_score": a.get("max_score"), "blocks": blocks})
+        if p.adaptive and p.dyn:
+            raise LoopError("a profile cannot combine adaptive_loops (decided once from the prompt) with "
+                            "dynamic_loops (decided per token)")
         if (p.loops or p.dyn or p.adaptive) and n == 0:
             raise LoopError("layer looping is not available on this model (no decoder layers found)")
         # rules

@@ -22,6 +22,7 @@ import json
 import logging
 import multiprocessing
 import sys
+import threading
 from http import HTTPStatus
 
 from livectl_core import compat as _compat
@@ -33,7 +34,8 @@ from .compat import SYMBOLS, TESTED
 log = logging.getLogger("livectl")
 RPC = "livectl"
 CORE = Core("sglang")
-_ST = {"registered": False, "routes": False, "selftest": False, "report": None}
+_ST = {"registered": False, "routes": False, "selftest": set(), "report": None}
+_ZMQ_LOCK = threading.Lock()
 
 
 # -------------------------------------------------------------- scheduler side ----
@@ -74,17 +76,24 @@ def _install(runner):
 
 
 def _selftest(orig, runner, forward_batch, a, kw):
-    """Runs on the first forward pass (SGLang's start-up warm-up request): the same batch is run three more
-    times -- plain, lightly steered, with a small layer loop -- before the real pass, which then rewrites the
-    KV entries.  A failure raises inside the scheduler, so the server does not come up."""
-    _ST["selftest"] = True
+    """Runs on the first forward pass of each kind -- prefill ("extend") and decode -- which SGLang's start-up
+    warm-up request provides: the same batch is run three more times (plain, lightly steered, with a small layer
+    loop) before the real pass, which then rewrites the KV entries.  Both kinds are tested because SGLang can run
+    one of them eagerly and replay a CUDA graph for the other (1.0.0 does so by default).  A failure raises inside
+    the scheduler, so the server does not come up."""
+    kind = "decode" if forward_batch.forward_mode.is_decode() else "extend"
+    if kind in _ST["selftest"]:
+        return
+    _ST["selftest"].add(kind)
     mode = _compat.selftest_mode()
     if mode == "off":
         return
     try:
         rep = CORE.selftest(lambda: orig(runner, forward_batch, *a, **kw))
-        log.info("livectl: self-test passed %s", json.dumps(rep))
+        CORE.info.setdefault("selftest_passes", {})[kind] = True
+        log.info("livectl: self-test passed (%s) %s", kind, json.dumps(rep))
     except SelfTestError as e:
+        CORE.info.setdefault("selftest_passes", {})[kind] = False
         CORE.abort_pass()
         if mode == "strict":
             raise
@@ -94,7 +103,7 @@ def _selftest(orig, runner, forward_batch, a, kw):
 def _around_forward(orig, self, forward_batch, *a, **kw):
     if not CORE.installed:
         _install(self)
-    if not _ST["selftest"]:
+    if len(_ST["selftest"]) < 2:
         _selftest(orig, self, forward_batch, a, kw)
     active = False
     if CORE.req:
@@ -194,11 +203,62 @@ def _around_rpc(orig, self, recv_req, *a, **kw):
 
 
 # ------------------------------------------------------------------ main side ----
+#
+# Control calls go from the HTTP process to the scheduler(s) as `RpcReqInput(method="livectl")`.
+#   SGLang >= 1.0.1: `tokenizer_manager.rpc_communicator` fans the request out to every scheduler and gathers
+#                    the answers (the mechanism behind `TokenizerManager.collective_rpc`).
+#   SGLang 1.0.0:    the tokenizer manager has no RPC communicator.  The scheduler still listens on the ZMQ
+#                    address `port_args.rpc_ipc_name` (the channel `Engine.collective_rpc` uses), which nobody
+#                    binds in HTTP-server mode.  We bind it and talk to it directly.  Only one scheduler answers,
+#                    so on 1.0.0 control calls are limited to single-scheduler deployments.
+
+def _rpc_transport():
+    """Which control transport this SGLang offers: 'communicator', 'zmq', or None."""
+    from sglang.srt.managers.tokenizer_manager import TokenizerManager
+    if hasattr(TokenizerManager, "collective_rpc"):
+        return "communicator"
+    try:
+        from sglang.srt.managers.io_struct import sock_recv, sock_send  # noqa: F401
+        from sglang.srt.utils.network import get_zmq_socket  # noqa: F401
+    except Exception:
+        return None
+    return "zmq" if hasattr(TokenizerManager, "init_ipc_channels") else None
+
+
+def _before_init_ipc(self, port_args, *a, **kw):
+    _ST["port_args"] = port_args
+    return None
+
+
+def _zmq_call(obj, timeout_ms=60000):
+    import zmq
+    from sglang.srt.managers.io_struct import sock_recv, sock_send
+    from sglang.srt.utils.network import get_zmq_socket
+    with _ZMQ_LOCK:
+        if _ST.get("rpc_sock") is None:
+            pa = _ST.get("port_args")
+            if pa is None or not getattr(pa, "rpc_ipc_name", None):
+                raise RuntimeError("the scheduler RPC address is unknown (TokenizerManager.init_ipc_channels was not seen)")
+            _ST["rpc_sock"] = get_zmq_socket(zmq.Context(1), zmq.DEALER, pa.rpc_ipc_name, True)
+        sock = _ST["rpc_sock"]
+        while sock.poll(0):                 # drop a late answer of an earlier call that timed out
+            sock_recv(sock)
+        sock_send(sock, obj)
+        if not sock.poll(timeout_ms):
+            raise TimeoutError("the scheduler did not answer the control call")
+        return sock_recv(sock)
+
 
 async def rpc_via_tokenizer_manager(tm, payload):
+    import asyncio
+
     from sglang.srt.managers.io_struct import RpcReqInput
-    tm.auto_create_handle_loop()
-    res = await tm.rpc_communicator(RpcReqInput(method=RPC, parameters={"payload": json.dumps(payload, ensure_ascii=False)}))
+    obj = RpcReqInput(method=RPC, parameters={"payload": json.dumps(payload, ensure_ascii=False)})
+    if hasattr(tm, "rpc_communicator"):
+        tm.auto_create_handle_loop()
+        res = await tm.rpc_communicator(obj)
+    else:
+        res = [await asyncio.get_running_loop().run_in_executor(None, _zmq_call, obj)]
     out = []
     for r in res:
         try:
@@ -248,6 +308,19 @@ def register():
         HookRegistry.register(M + "sample", _around_sample, HookType.AROUND)
         _ST["registered"] = True
     if multiprocessing.current_process().name == "MainProcess" or "sglang.srt.entrypoints.http_server" in sys.modules:
+        if not _ST.get("transport"):
+            try:
+                _ST["transport"] = _rpc_transport()
+            except Exception as e:
+                _fatal(f"livectl: could not inspect SGLang's control-call transport ({type(e).__name__}: {e})")
+            if _ST["transport"] is None:
+                _fatal("livectl: this SGLang offers neither TokenizerManager.collective_rpc nor the ZMQ RPC channel "
+                       "(PortArgs.rpc_ipc_name); control calls would not reach the scheduler. See compat.md.")
+            if _ST["transport"] == "zmq":
+                from sglang.srt.plugins.hook_registry import HookRegistry, HookType
+                HookRegistry.register("sglang.srt.managers.tokenizer_manager.TokenizerManager.init_ipc_channels",
+                                      _before_init_ipc, HookType.BEFORE)
+            log.info("livectl: control calls use the '%s' transport", _ST["transport"])
         try:
             _add_routes()
         except Exception as e:          # without the routes no profile can be registered
