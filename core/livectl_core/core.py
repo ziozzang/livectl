@@ -231,6 +231,17 @@ class _Batch:
     __slots__ = ("groups", "T", "T_pad", "R", "hit", "lp", "rowinfo", "cap", "defer", "info")
 
 
+
+# Gemma 4 decoder layers (SGLang) whose post-FFN norm livectl routes through the unfused path so that its hook runs.
+# "main": whether the engine's own passes use the unfused path (True except in graph mode at level `off`).
+UNFUSED = {"mods": [], "main": True}
+
+
+def set_unfused(on):
+    """Route the collected layers through the unfused (True) or the engine's fused (False) post-FFN norm path."""
+    for m in UNFUSED["mods"]:
+        m.has_ple = bool(on)
+
 class Core:
     mode = "eager"                 # python hooks, run on every forward pass (graph.py has the recorded-graph variant)
 
@@ -297,11 +308,15 @@ class Core:
         # Gemma 4 models without per-layer inputs (e.g. the 12B dense model), so a hook on that module never runs.
         # Flipping the layer's has_ple flag routes it through the unfused path with the same arithmetic
         # (post_ff_norm(h) + residual, then * layer_scalar; no per-layer input when per_layer_input is None).
+        # The flip is kept to the passes where livectl's hooks must see that site (see `set_unfused`): in graph mode
+        # at level `off` the engine's own passes keep the fused kernel, so requests without a profile are computed
+        # exactly as without the plugin, and only livectl's sub-batch runs the unfused path.
         if os.environ.get("LIVECTL_SGL_UNFUSE", "1") != "0":
             for _name, _mod in model.named_modules():
                 if getattr(_mod, "has_ple", None) is False and hasattr(_mod, "post_feedforward_layernorm") \
-                        and getattr(_mod, "per_layer_input_gate", None) is None:
-                    _mod.has_ple = True
+                        and getattr(_mod, "per_layer_input_gate", None) is None and _mod not in UNFUSED["mods"]:
+                    UNFUSED["mods"].append(_mod)
+            set_unfused(UNFUSED["main"])
         if not keys:
             raise RuntimeError("livectl: no probe sites (layers.<n>.post_attention_layernorm / "
                                "post_feedforward_layernorm) were found on this model")

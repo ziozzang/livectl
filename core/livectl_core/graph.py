@@ -71,7 +71,7 @@ import time
 import numpy as np
 import torch
 
-from .core import CAPTURE_STEPS_MAX, K_LOOPS, K_PROFILE, Core, SelfTestError, _Batch, _expand_sites, _Group
+from .core import CAPTURE_STEPS_MAX, K_LOOPS, K_PROFILE, Core, SelfTestError, UNFUSED, _Batch, _expand_sites, _Group, set_unfused
 from .loops import LoopError
 
 LEVELS = ("off", "probe", "steer", "full")
@@ -525,6 +525,10 @@ class GraphCore(Core):
         compiled: the engine traces the model with torch.compile (see GraphConfig)."""
         if self.installed:
             return self.info
+        cfg = GraphConfig.from_env(max_tokens, compiled=compiled)
+        # level `off` records nothing, so the engine's passes keep its own (fused) kernels; the sub-batch switches
+        # the unfused path on for its own passes only (sub_run)
+        UNFUSED["main"] = cfg.level != "off"
         keys, seen = self._find_sites(model)
         self.sites = keys
         self.site_index = {k: i for i, k in enumerate(keys)}
@@ -533,7 +537,7 @@ class GraphCore(Core):
         mods = [seen[k][1] for k in keys]
         hidden = self._hidden_size(model, mods[0])
         self.hidden = hidden
-        self.cfg = GraphConfig.from_env(max_tokens, compiled=compiled)
+        self.cfg = cfg
         if self.cfg.level != "off":
             self.gs = GraphSites(self.cfg, keys, mods, p.device, p.dtype, hidden)
             self.gs.install()
@@ -591,9 +595,11 @@ class GraphCore(Core):
         if not groups:
             return
         SUB_ACTIVE[0] = True
+        set_unfused(True)
         try:
             res, failed = self.subrun.run(ib, hidden_states, rows, list(groups.values()))
         finally:
+            set_unfused(UNFUSED["main"])
             SUB_ACTIVE[0] = False
         for key, msg in failed:
             rs = self.req.get(key)
