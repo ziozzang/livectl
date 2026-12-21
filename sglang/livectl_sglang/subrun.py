@@ -304,6 +304,11 @@ class SubRunner:
         self.use_graphs = os.environ.get("LIVECTL_SUB_GRAPH", "1") != "0" and getattr(
             runner, "lora_manager", None) is None
         self.max_graph_rows = int(os.environ.get("LIVECTL_SUB_GRAPH_ROWS", "8"))
+        # tensor parallelism: recording the layers' all-reduces would need SGLang's graph-capture context for its
+        # custom all-reduce; untested, so with more than one rank the sub-batch runs eagerly
+        tp = int(getattr(runner, "tp_size", 1) or 1)
+        if tp > 1 and os.environ.get("LIVECTL_SUB_GRAPH_TP") != "1":
+            self.use_graphs = False
         self.graphs, self.seen, self.gpool = {}, {}, None
         self.counters.update({"graph_replays": 0, "graph_captures": 0, "graph_capture_failed": 0,
                               "graph_misfit": 0})

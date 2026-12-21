@@ -59,7 +59,7 @@ run in graph mode.
 | refusals (loops, unrecorded decision site, level too low, full bank, row overflow) are explicit errors | all | all |
 | requests without a profile vs a server without the plugin (24 prompts, top-20 log-probs of every step) | level `probe`: bit-identical; `steer` / `full`: not bit-identical (first-token log-prob difference: mean 0.08, max 0.44; same 40-token text for 17/24) | bit-identical at every level |
 
-### Layer loops in graph mode (vLLM 0.35.0 only)
+### Layer loops in graph mode (vLLM 0.35.0)
 
 Gemma 4 E4B, one A100 80 GB, temperature 0, top-20 log-probs of every step. "eager server" = the same plugin
 with `--enforce-eager` (the eager controller); "plugin-free" = the same vLLM without the plugin.
@@ -102,6 +102,63 @@ Known engine-specific effects:
   generated token: log-prob difference mean 0.08 (max 0.44), KL 0.0008 — for comparison, vLLM's own eager and
   compiled modes differ by 0.09 (max 0.61), KL 0.0016, and two starts of the same configuration are
   bit-identical. Within one server the outputs are reproducible and do not depend on other requests' profiles.
+
+### Layer loops in graph mode (SGLang 1.0.1)
+
+Gemma 4 E4B, Triton attention, page size 1, one A100 80 GB, temperature 0, top-20 log-probs of every step.
+"eager server" = the same plugin with both CUDA-graph backends disabled; "plugin-free" = SGLang without the plugin.
+
+| check | result |
+|---|---|
+| looping requests vs the eager server, the same 10 loop specs x 8 prompts x 32 tokens | bit-identical 80/80 (2,560/2,560 steps): sub-batch run eagerly (levels `off`, `probe`) and with recorded decode steps (levels `off`, `steer`: 2,460 replays, 10 recordings, 0 steps that did not fit) |
+| requests without livectl options vs plugin-free, one at a time, 24 prompts x 64 tokens | bit-identical 1,536/1,536 steps (levels `off`, `probe`, `steer`) |
+| fixed batch (`/generate` with a list) of 8 looping (6 schedules) + 8 plain requests: plain rows vs an all-plain batch on plugin-free | bit-identical 8/8, twice (with and without recorded sub-batch steps) |
+| KV capacity reported by SGLang (`max_total_num_tokens`, `--mem-fraction-static 0.8`) | 593,747 tokens plugin-free = level `off` = `probe` = `steer` |
+| time per token (streamed, 64 tokens, median of 4 prompts) | plain 8.884 ms (plugin-free 8.882); looping 20.8 / 21.6 / 21.2 ms for 12–16 x2 / 20–28 x2 / 24–30 x2 (eager server: 95.4 / 103.2 / 97.5; sub-batch not recorded: 106.0 / 114.6 / 109.2); a plain request in a step with 1 / 4 looping requests: 20.9 / 21.9 ms |
+| extra-pass KV held | only while a looping request runs: peak 108 tokens of slots in the 10-spec test; 0 after the requests ended |
+
+SGLang internals the graph-mode loops use (`sglang/livectl_sglang/subrun.py`), all checked at start-up where they
+are importable symbols:
+
+| assumption | where it comes from | if it breaks |
+|---|---|---|
+| `ForwardBatch` is a dataclass whose per-token (`input_ids`, `positions`) and per-request fields (`req_pool_indices`, `seq_lens`, `extend_*`, `rids`, `lora_ids`, ...) can be cut to a subset of requests; other set fields make the sub-batch refuse (multimodal input, speculative decoding, DP attention / two-batch overlap) | `sglang/srt/model_executor/forward_batch_info.py` | the sub-batch fails its requests with a message naming the field |
+| `RunnerIds.own_plan(forward_batch)` + `IterationIds.bind` turn a batch's allocator ids into the write ids of every sub-pool | `sglang/srt/mem_cache/kv/alloc/` | symbol check |
+| `attn_backend.init_forward_metadata(forward_batch)` builds the read rails (full and window sub-pools) from `req_to_token` rows and lengths into `forward_metadata`, which the layers read at call time; the backend writes at `forward_batch.out_cache_loc` | `sglang/srt/layers/attention/triton_backend.py` | wrong results: caught by the bit-identity tests against the eager server, not at start-up |
+| `ReqToTokenPool.alloc_rows` / `free_rows` / `write` and the token allocator's `alloc` / `free` hand out rows and slots that the scheduler does not track elsewhere | `sglang/srt/mem_cache/memory_pool.py`, `allocator/` | symbol check; a leak would show in SGLang's own idle memory check |
+| the decode step's next-token logits are `logits_output.next_token_logits` [requests, vocab], written before `ModelRunner.sample` | `ModelRunner.forward` / `sample` | the sub-batch checks the shape and fails its requests |
+
+## Several GPUs (code review; not run)
+
+Only one GPU was available (Colab A100), so nothing below was measured on several GPUs.
+
+**Tensor parallelism (TP).** Both engines load the plugin in every rank (vLLM: every worker; SGLang: every
+scheduler process), and control calls reach every rank (vLLM `collective_rpc`, SGLang `rpc_communicator`; the
+HTTP answer reports per-rank digests so an inconsistent registration is visible). What livectl reads and changes
+is the residual stream after `post_attention_layernorm` / `post_feedforward_layernorm`, i.e. after the
+all-reduce of the row-parallel `o_proj` / `down_proj`; it is the same tensor on every rank, so every rank computes
+the same probe values, makes the same rule / block / adaptive decisions and adds the same steering vector. Each
+rank keeps the KV of its own heads; the extra passes of a loop are per rank as well (vLLM: livectl's pool per
+worker; SGLang: each rank's own allocator — slot numbers need not agree across ranks). The sub-batch forward
+contains the layers' all-reduces, so all ranks must run the same sub-batches in the same order. That holds as long
+as the decisions are the same on every rank (same request table, same replicated values); an error that happens
+on one rank only (e.g. an out-of-memory error) would leave the other ranks waiting in a collective. With more than
+one rank the sub-batch is not recorded into a CUDA graph on either engine (the engines' custom all-reduce needs
+their graph-capture context; untested; `LIVECTL_SUB_GRAPH_TP=1` overrides).
+`tests/test_tp_sim.py` simulates TP = 2 with two threads (sharded heads and MLP columns, own KV caches, own
+controllers, a barrier as all-reduce): the ranks stay bit-identical and in lock-step, and the result equals the
+unsharded model to 1e-14.
+
+**Pipeline parallelism.** A loop block may span pipeline stages and the sub-batch runs the whole layer stack in
+one process, so graph-mode loops are refused with an explicit message when `pipeline_parallel_size` / `pp_size`
+is above 1. Probes and steering at the sites of a stage would work per stage (not tested).
+
+**Data parallelism / DP attention.** Replicas are independent servers as far as livectl is concerned (each holds
+its own requests); SGLang's DP attention changes the batch layout and is refused by the sub-batch (not tested).
+
+**Hardware for a real test:** one machine with 2 GPUs of the same kind connected by NVLink (e.g. 2 x A100 80 GB
+SXM or 2 x H100), for TP = 2 of Gemma 4 E4B on vLLM 0.35.0 and SGLang 1.0.1; 4 GPUs to also cover TP = 4 or a
+larger model (Gemma 4 12B, Qwen4-35B-A3B).
 
 ## Start-up checks
 

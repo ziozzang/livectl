@@ -21,8 +21,8 @@ Author: Jioh Jung <ziozzang@skku.edu>, Sungkyunkwan University. License: Apache-
 
 > **Status: research tool.** Probing, steering, rules and live control work in the engines' *default* serving
 > configuration (vLLM: torch.compile + CUDA graphs, SGLang: CUDA graphs) — see "Two modes" below. Layer loops
-> work in vLLM's default configuration too ("Layer loops in graph mode"); on SGLang they still need the eager
-> mode, which is several times slower. Whatever a server cannot do is refused with an
+> work in both engines' default configuration too ("Layer loops in graph mode"). Whatever a server cannot do is
+> refused with an
 > error when the profile is registered or the request arrives — a profile is never silently ignored, and the
 > plugin never switches the engine to eager execution on its own.
 
@@ -52,7 +52,7 @@ Uninstalling the packages restores the stock engine; nothing in the engine's fil
 ## Start a server
 
 ```sh
-# default serving configuration (graph mode: probes, steering, rules, live control; vLLM also layer loops)
+# default serving configuration (graph mode: probes, steering, rules, live control, layer loops)
 VLLM_PLUGINS=livectl vllm serve google/gemma-4-E4B-it --dtype bfloat16          # vLLM 0.35.0
 # loops only, nothing recorded into the engine's forward pass (requests without a loop run exactly as without
 # the plugin, bit for bit, at the same speed)
@@ -278,7 +278,7 @@ Rule timing: `next` decides from the whole step and acts from the next token; `s
 seen so far and acts on the current token — for a loop rule that means sites up to the last layer of the block.
 When several loop rules fire, the largest `repeats` wins.
 
-## Layer loops in graph mode (vLLM)
+## Layer loops in graph mode (vLLM and SGLang)
 
 A recorded forward pass runs every layer once, in order, for every token row, so a loop cannot be part of it.
 livectl therefore leaves the recording alone and computes looping requests separately:
@@ -310,6 +310,66 @@ request in it (the batch waits for the sub-batch).
 
 Not supported in graph mode (refused): loop rules with `timing: same` (they would decide inside the recorded
 pass). Multimodal inputs in a looping request were not tested.
+
+### SGLang
+
+Same design, with two differences that follow from SGLang's memory layout:
+
+* **Where the extra visits' KV lives.** SGLang addresses its KV cache by token slots through a request table
+  (`req_to_token`). livectl takes, for each looping request only, one request-table row per extra pass and as
+  many token slots as the request is long from SGLang's own allocator, and returns them when the request ends.
+  The keys/values of pass *p* of layer *L* are written into layer *L*'s own buffer at the pass-*p* slots. Nothing
+  is reserved at start-up: the KV capacity SGLang reports (`max_total_num_tokens`) is the same as without the
+  plugin, and requests without a loop never hold such slots. While a looping request runs, its extra passes use
+  capacity of the shared pool as a longer request would. When the pool has no free slots, the looping request
+  is stopped with an error (other requests are not affected).
+* **How a visit reaches its slots.** SGLang's attention reads through the backend's per-step metadata
+  (`attn_backend.forward_metadata`, from `init_forward_metadata`) and writes at `forward_batch.out_cache_loc`. The
+  sub-batch is planned once per extra pass with that pass's request-table rows and slots; binding a visit to a
+  layer swaps that metadata and the write locations in for the duration of the layer call (full and
+  sliding-window sub-pools alike).
+
+The sub-batch's next-token logits replace the looping requests' rows of the batch's logits before sampling (SGLang
+computes the logits inside its recorded decode step). A decode step of a fixed-loop sub-batch is recorded into a
+CUDA graph of its own on the second step with that schedule (the metadata is still planned eagerly every step
+and copied into persistent buffers; the attention backend's host-side kernel choice is part of the graph key).
+`LIVECTL_SUB_GRAPH=0`, `LIVECTL_SUB_GRAPH_ROWS` as for vLLM. A failure inside the sub-batch fails its requests
+only.
+
+Results (Gemma 4 E4B, SGLang 1.0.1, Triton attention, A100 80 GB): looping requests bit-identical to the
+eager-mode server for the same 10 loop specs (80/80 requests, 2,560/2,560 steps; levels `off`, `probe` and `steer`, with
+and without the recorded decode steps); requests without a loop bit-identical to a server without the plugin (24 prompts x 64
+tokens, levels `off`, `probe` and `steer`; and inside a fixed batch with 8 looping requests, 8/8 twice); KV capacity
+593,747 tokens with and without the plugin; time per token: plain 8.88 ms (8.88 ms without the plugin), looping
+20.8–21.6 ms (eager-mode server 95–103 ms; 106–115 ms when the sub-batch is not recorded).
+
+### LoRA adapters
+
+With `--enable-lora` the sub-batch maps its own rows to adapters (vLLM: `_set_active_loras` for the sub-batch
+rows, restored before the batch's logits; SGLang: `lora_manager.prepare_lora_batch` on the sub-batch), so a
+request can use an adapter, a steering profile and a loop at once. Sub-batch steps with adapter rows run eagerly.
+Note that LoRA kernels of both engines are not bit-for-bit reproducible from run to run (vLLM 0.35.0 measured:
+the same fixed batch twice gives different log-probs for some adapter rows; rows without an adapter are
+identical), so comparisons involving adapter rows can only be made up to that noise.
+
+## Virtual models
+
+A virtual model is a model name that stands for a value-level composition — a served model or LoRA adapter, a
+livectl profile, and sampling defaults — in the spirit of mlxcel's profile-named models. Nothing is loaded or
+compiled: the name is resolved in the HTTP process when a request arrives.
+
+```sh
+curl -X POST $B/livectl/virtual_models -H "$H" -d '{"name": "writer-calm", "model": "my-lora",
+     "profile": "calm_steer", "defaults": {"temperature": 0.7, "max_tokens": 256}}'
+curl $B/v1/chat/completions -H "$H" -d '{"model": "writer-calm", "messages": [...]}'
+curl $B/v1/models                                                   # lists writer-calm next to the served models
+curl -X DELETE $B/livectl/virtual_models/writer-calm
+```
+
+`model` is what the engine itself would accept (vLLM: the served name or a `--lora-modules` name; SGLang: the
+served name or `base:adapter`). The virtual model's profile replaces a profile the request names itself; the
+defaults fill only fields the request leaves out. Registration fails if the profile is not registered. The table
+lives in the HTTP process (one API server process; it is not persisted across restarts).
 
 ## How looping works here (eager mode)
 
@@ -353,6 +413,7 @@ python tests/test_core_unit.py                 # no engine: toy transformer vs a
 python tests/test_graph_unit.py [--compile]    # no engine: recorded operations vs the Python hooks, replayed
                                                # from CUDA graphs and under torch.compile (needs a GPU for those)
 python tests/test_subbatch_unit.py             # no engine: graph-mode loops (sub-batch, separate visit caches)
+python tests/test_tp_sim.py                    # no engine: tensor parallelism (TP=2) simulated with two threads
 python tests/lp_feat.py vllm zero|kvsem|adaptive|dyn|speed|fail      # against a running server
 python tests/lp_feat.py vllm batch             # vLLM offline engine (fixed batch composition)
 ```
@@ -363,13 +424,15 @@ are not in this repository yet; they are run from the original development tree 
 
 ## Limits
 
-* Layer loops in graph mode: vLLM only (sub-batch); SGLang needs its eager mode for them. A step that holds a
-  looping request is as slow as the sub-batch for every request in it.
+* Layer loops in graph mode run as a sub-batch after the engine's own pass: a step that holds a looping request
+  is as slow as the sub-batch for every request in it. SGLang: tested with the Triton attention backend and page
+  size 1 (other settings are refused or untested).
 * Graph mode fixes its capacities at start-up (`LIVECTL_GRAPH_*`). A profile that does not fit is refused when it
   is registered; it is not queued and the server does not re-record by itself.
 * Graph mode was tested on vLLM 0.35.0 and SGLang 1.0.1 only (see `compat.md`).
-* One GPU, one worker was tested. Tensor / pipeline / data parallel setups were not. On SGLang 1.0.0 control
-  calls reach a single scheduler only (see `compat.md`).
+* One GPU, one worker was tested. Tensor / pipeline / data parallel setups were not run (see `compat.md`,
+  "Several GPUs", for what the code does under tensor parallelism and `tests/test_tp_sim.py` for a simulation).
+  Graph-mode loops refuse pipeline parallelism. On SGLang 1.0.0 control calls reach a single scheduler only.
 * Layer loops need a model whose decoder layers are found as `layers.<n>` and called one after another with a
   per-layer argument list; only Gemma 4 (E4B) was tested. See `compat.md` for what the adapters assume.
 * `adaptive_loops` ports mlxcel's loop promotion only (not its temperature / adapter / patch actions) and needs
