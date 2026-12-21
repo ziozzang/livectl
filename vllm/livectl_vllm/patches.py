@@ -201,6 +201,12 @@ def _attach_sub(runner):
     """Graph mode: the eager controller for sub-batch requests (layer loops; see subrun.py).  Installed after
     warm-up, i.e. after vLLM compiled and captured, so its Python hooks are not part of any recording."""
     from .subrun import PoolLayers, SubRunner, pool_tokens
+    pc = getattr(runner.vllm_config, "parallel_config", None)
+    if int(getattr(pc, "pipeline_parallel_size", 1) or 1) > 1:
+        # a loop block may span pipeline stages; the sub-batch runs the whole layer stack in one process
+        CORE.sub_unavailable = "graph-mode layer loops do not support pipeline parallelism (pipeline_parallel_size > 1)"
+        log.warning("livectl: %s", CORE.sub_unavailable)
+        return
     layers = PoolLayers(runner.model, runner, pool_tokens())
     sub = Core("vllm")
     sub.install(runner.model, layers)

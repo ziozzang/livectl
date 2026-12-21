@@ -45,6 +45,13 @@ SYMBOLS = [
         "graph-mode loops: run the sub-batch through the model's own (uncompiled) forward"),
     Sym("vllm.forward_context:get_forward_context"),
     Sym("vllm.v1.worker.utils:AttentionGroup", attrs=("kernel_block_size",)),
+    # graph-mode loops with --enable-lora: the sub-batch maps its own token rows to adapters
+    Sym("vllm.v1.worker.lora_model_runner_mixin:LoRAModelRunnerMixin._set_active_loras",
+        ("prompt_lora_mapping", "token_lora_mapping", "lora_requests"),
+        "graph-mode loops with LoRA: adapter mapping of the sub-batch rows"),
+    Sym("vllm.v1.worker.gpu.lora_utils:LoraState.make_lora_inputs",
+        ("req_ids", "idx_mapping", "num_scheduled_tokens", "num_logits")),
+    Sym("vllm.v1.worker.gpu.lora_utils:LoraState.get_activate_loras", ("req_ids",)),
 ]
 
 # Fields of the input batch read every pass (checked on the first pass; a missing one stops the engine).

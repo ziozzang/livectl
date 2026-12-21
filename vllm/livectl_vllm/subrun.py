@@ -204,6 +204,14 @@ class SubRunner:
         self.gpool = None
         self.max_graph_rows = int(os.environ.get("LIVECTL_SUB_GRAPH_ROWS", "8"))
         self.use_graphs = os.environ.get("LIVECTL_SUB_GRAPH", "1") != "0"
+        # Tensor parallelism: the sub-batch's layers all-reduce across ranks.  Recording that into a CUDA graph of
+        # our own would need vLLM's graph-capture context for its custom all-reduce buffers; untested, so with
+        # more than one rank the sub-batch runs eagerly (every rank runs the same sub-batches in the same order,
+        # because every rank holds the same request table and sees the same replicated residual stream).
+        pc = getattr(runner.vllm_config, "parallel_config", None)
+        self.tp = int(getattr(pc, "tensor_parallel_size", 1) or 1)
+        if self.tp > 1 and os.environ.get("LIVECTL_SUB_GRAPH_TP") != "1":
+            self.use_graphs = False
         # vLLM picks plain PyTorch implementations of its norm / rotary / activation operations when it compiles
         # the model (the compiler fuses them).  The sub-batch is not compiled: it uses the priority vLLM uses for
         # an uncompiled model on this platform (its CUDA kernels), as an eager-mode server does.
@@ -278,8 +286,12 @@ class SubRunner:
                     failed.append((k, str(PoolFull(k))))
             if keep:
                 ok_groups.append(keep)
-        for keys in ok_groups:
-            out.append(self._group(ib, hidden_states, rows, keys, bts, sms, dev))
+        try:
+            for keys in ok_groups:
+                out.append(self._group(ib, hidden_states, rows, keys, bts, sms, dev))
+        finally:
+            if ok_groups:
+                self._lora_restore(ib)
         self.counters["steps"] += 1
         self.ms += 1000.0 * (time.perf_counter() - t0)
         return out, failed
@@ -357,6 +369,27 @@ class SubRunner:
                 self.ly.restore_all()
                 self.ly.ctx = None
         return h
+
+    def _lora_set(self, ib, b_idx, lens):
+        """LoRA (--enable-lora): vLLM maps the step's token rows to adapters for the whole batch; the sub-batch
+        has other rows, so it gets a mapping of its own for its forward pass (restored by _lora_restore before the
+        batch's logits are computed).  Returns True when a sub-batch row uses an adapter."""
+        r = self.runner
+        if not getattr(r, "lora_config", None):
+            return False
+        st = r.lora_state
+        lid = st.lora_ids[ib.idx_mapping_np[b_idx]]
+        r._set_active_loras(tuple(int(x) for x in lid), tuple(int(x) for x in lid.repeat(lens)),
+                            st.get_activate_loras([ib.req_ids[int(b)] for b in b_idx]))
+        self.counters["lora_rows"] = self.counters.get("lora_rows", 0) + int((lid != 0).sum())
+        return bool((lid != 0).any())
+
+    def _lora_restore(self, ib):
+        r = self.runner
+        if not getattr(r, "lora_config", None):
+            return
+        r._set_active_loras(*r.lora_state.make_lora_inputs(ib.req_ids, ib.idx_mapping_np, ib.num_scheduled_tokens,
+                                                            np.diff(ib.cu_num_logits_np)))
 
     def _graph_key(self, keys, lens):
         """A sub-batch can be recorded into a CUDA graph when what it computes depends only on the token values
@@ -505,7 +538,8 @@ class SubRunner:
         ids = ib.input_ids[tok]
         t2 = time.perf_counter()
         h = None
-        gk = self._graph_key(keys, lens)
+        has_lora = self._lora_set(ib, b_idx, lens)
+        gk = None if has_lora else self._graph_key(keys, lens)
         if gk is not None and self.graphs.get(gk, 0) is not None:
             h = self._graph_run(gk, keys, sub_rows, ids, positions, seq_lens, main_bt, main_sm, vis_bt, vis_sm,
                                 common)
