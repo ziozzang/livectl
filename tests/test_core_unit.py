@@ -376,6 +376,54 @@ def test_selftest_detects_dead_hooks():
         pass
 
 
+def test_virtual_model_middleware_rewrites_and_guards_errors():
+    """VirtualModelMiddleware rewrites OpenAI POST bodies, appends to 200 /v1/models, and leaves 401 untouched."""
+    import asyncio
+    import json
+    from livectl_core.http import VIRTUAL, VirtualModelMiddleware, _vm_check
+    VIRTUAL.clear()
+    try:
+        VIRTUAL["writer-calm"] = _vm_check({"name": "writer-calm", "model": "my-lora",
+                                            "profile": "calm_steer", "defaults": {"temperature": 0.7}})
+
+        async def app(scope, receive, send):
+            if scope["method"] == "POST":
+                msg = await receive()
+                await send({"type": "http.response.start", "status": 200, "headers": []})
+                await send({"type": "http.response.body", "body": msg["body"], "more_body": False})
+                return
+            st = 401 if scope.get("query_string") == b"unauth" else 200
+            body = {"detail": "Unauthorized"} if st == 401 else {"object": "list", "data": [{"id": "base", "created": 9}]}
+            await send({"type": "http.response.start", "status": st, "headers": []})
+            await send({"type": "http.response.body", "body": json.dumps(body).encode(), "more_body": False})
+
+        mw = VirtualModelMiddleware(app, "vllm")
+
+        async def call(method, path, payload=None, qs=b""):
+            out = []
+            sent = False
+
+            async def recv():
+                nonlocal sent
+                if not sent:
+                    sent = True
+                    return {"type": "http.request", "body": json.dumps(payload).encode() if payload else b"", "more_body": False}
+                return {"type": "http.disconnect"}
+            await mw({"type": "http", "method": method, "path": path, "query_string": qs, "headers": []},
+                     recv, lambda m: out.append(m) or asyncio.sleep(0))
+            return out[0]["status"], json.loads(out[1]["body"])
+
+        st, rewritten = asyncio.run(call("POST", "/v1/chat/completions", {"model": "writer-calm", "messages": []}))
+        assert st == 200 and rewritten["model"] == "my-lora" and rewritten["temperature"] == 0.7
+        assert rewritten["vllm_xargs"]["lc_profile"] == "calm_steer"
+        st200, ok_models = asyncio.run(call("GET", "/v1/models"))
+        assert st200 == 200 and [m["id"] for m in ok_models["data"]] == ["base", "writer-calm"]
+        st401, err_models = asyncio.run(call("GET", "/v1/models", qs=b"unauth"))
+        assert st401 == 401 and "data" not in err_models and err_models == {"detail": "Unauthorized"}
+    finally:
+        VIRTUAL.clear()
+
+
 if __name__ == "__main__":
     for k, f in sorted(globals().items()):
         if k.startswith("test_"):

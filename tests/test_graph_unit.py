@@ -62,6 +62,7 @@ class Toy(nn.Module):
         super().__init__()
         self.layers = nn.ModuleList([Layer() for _ in range(N)])
 
+    @torch.no_grad()
     def forward(self, x):
         for layer in self.layers:
             x = layer(x)
@@ -153,6 +154,7 @@ class Driver:
         self.runner = runner or (lambda model, x: model(x))
         self.out, self.forced = [], []
 
+    @torch.no_grad()
     def run(self, schedule, controls=None):
         core = self.core
         gen = torch.Generator().manual_seed(123)

@@ -490,10 +490,13 @@ class SubRunner:
             torch.cuda.synchronize()
             # host-side preparation (makes small device tensors from host lists) must happen outside the recording
             self.sub.begin_pass(sub_rows, R, R, R)
-            with torch.cuda.graph(g, pool=self.gpool):
-                hh = self._forward(main_md, slot_by_layer, ctx, R, b["ids"], b["pos"], sub_rows, R, finish=False,
-                                   begin=False)
-                b["out"] = hh
+            try:
+                with torch.cuda.graph(g, pool=self.gpool):
+                    hh = self._forward(main_md, slot_by_layer, ctx, R, b["ids"], b["pos"], sub_rows, R, finish=False,
+                                       begin=False)
+                    b["out"] = hh
+            finally:
+                self.sub.abort_pass()
         except Exception as e:
             self.counters["graph_capture_failed"] += 1
             log.warning("livectl: could not record the sub-batch step (%s: %s); it keeps running eagerly",

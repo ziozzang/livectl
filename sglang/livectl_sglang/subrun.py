@@ -340,6 +340,7 @@ class SubRunner:
                 if self.slots.ensure(k, self._max_passes(rs), n):
                     keep.append(k)
                 else:
+                    self.slots.release(k)
                     self.counters["pool_full"] += 1
                     failed.append((k, str(PoolFull(k))))
             if keep:
@@ -640,18 +641,17 @@ class SubRunner:
         try:
             torch.cuda.synchronize()
             self.sub.begin_pass(sub_rows, R, R, R)      # host-side preparation outside the recording
-            cs.use(0)
-            with torch.cuda.graph(g, pool=self.gpool):
-                b["out"] = self._eager(sfb_s, sub_rows, R, R, finish=False, begin=False)
+            try:
+                cs.use(0)
+                with torch.cuda.graph(g, pool=self.gpool):
+                    b["out"] = self._eager(sfb_s, sub_rows, R, R, finish=False, begin=False)
+            finally:
+                self.sub.abort_pass()
         except Exception as e:
             self.counters["graph_capture_failed"] += 1
             log.warning("livectl: could not record the sub-batch step (%s: %s); it keeps running eagerly",
                         type(e).__name__, e)
             self.use_graphs = False
-            try:
-                self.sub.abort_pass()
-            except Exception:
-                pass
             return out_now
         self.graphs[gk] = {"graph": g, "buf": b, "plan_ids": [id(pl) for pl in plans]}
         self.counters["graph_captures"] += 1

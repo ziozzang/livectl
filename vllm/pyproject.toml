@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "livectl-vllm"
-version = "0.4.0"
+version = "0.5.0"
 description = "vLLM adapter of livectl (plugin, no engine patches)"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -12,7 +12,7 @@ license = { text = "Apache-2.0" }
 authors = [{ name = "Jioh Jung", email = "ziozzang@skku.edu" }]
 # vLLM itself is deliberately not a dependency: install the plugin into the environment that already has the
 # vLLM you run.  The supported range is checked at start-up (see compat.md).
-dependencies = ["livectl-core==0.4.0"]
+dependencies = ["livectl-core==0.5.0"]
 
 [tool.setuptools]
 packages = ["livectl_vllm"]

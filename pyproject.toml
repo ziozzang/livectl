@@ -6,17 +6,17 @@ build-backend = "setuptools.build_meta"
 # The code lives in three distributions: core/ (livectl-core), vllm/ (livectl-vllm), sglang/ (livectl-sglang).
 [project]
 name = "livectl"
-version = "0.4.0"
+version = "0.5.0"
 description = "Live activation probing, closed-loop steering and layer looping for vLLM and SGLang, as a plugin"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "Apache-2.0" }
 authors = [{ name = "Jioh Jung", email = "ziozzang@skku.edu" }]
-dependencies = ["livectl-core==0.4.0"]
+dependencies = ["livectl-core==0.5.0"]
 
 [project.optional-dependencies]
-vllm = ["livectl-vllm==0.4.0"]
-sglang = ["livectl-sglang==0.4.0"]
+vllm = ["livectl-vllm==0.5.0"]
+sglang = ["livectl-sglang==0.5.0"]
 
 [tool.setuptools]
 packages = []

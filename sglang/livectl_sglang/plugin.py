@@ -272,6 +272,24 @@ def _after_result(result, self, batch, *a, **kw):
     return None
 
 
+def _after_abort(result, self, recv_req, *a, **kw):
+    """Release tracked state and extra-pass KV slots for requests aborted while queued or retracted (running
+    requests stay in running_batch until process_batch_result finishes them)."""
+    if CORE.req:
+        live = set()
+        for q in (getattr(self, "waiting_queue", None) or (),
+                  getattr(getattr(self, "running_batch", None), "reqs", None) or (),
+                  getattr(getattr(self, "cur_batch", None), "reqs", None) or ()):
+            for r in q:
+                rid = getattr(r, "rid", None)
+                if rid is not None:
+                    live.add(rid)
+        for rid in list(CORE.req):
+            if rid not in live:
+                CORE.finish_request(rid)
+    return None
+
+
 def _around_rpc(orig, self, recv_req, *a, **kw):
     if getattr(recv_req, "method", None) != RPC:
         return orig(self, recv_req, *a, **kw)
@@ -387,6 +405,12 @@ def register():
         HookRegistry.register(S + "handle_generate_request", _before_generate, HookType.BEFORE)
         HookRegistry.register(S + "process_batch_result", _before_result, HookType.BEFORE)
         HookRegistry.register(S + "process_batch_result", _after_result, HookType.AFTER)
+        from sglang.srt.managers.scheduler import Scheduler as _Sched
+        if hasattr(_Sched, "handle_abort_request"):
+            try:
+                HookRegistry.register(S + "handle_abort_request", _after_abort, HookType.AFTER)
+            except Exception:
+                pass
         HookRegistry.register(S + "handle_rpc_request", _around_rpc, HookType.AROUND)
         HookRegistry.register(M + "init_cuda_graphs", _before_init_graphs, HookType.BEFORE)
         HookRegistry.register(M + "init_cuda_graphs", _after_init_graphs, HookType.AFTER)

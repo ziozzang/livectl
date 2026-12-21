@@ -24,7 +24,6 @@ import torch
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "core"))
 sys.path.insert(0, HERE)
-os.environ["LIVECTL_GRAPH_LEVEL"] = "off"
 
 from livectl_core.core import Core  # noqa: E402
 from livectl_core.graph import GraphCore  # noqa: E402
@@ -94,7 +93,15 @@ class GraphHarness:
     def __init__(self, model=None):
         self.model = model or Toy().eval()
         self.core = GraphCore("toy")
-        self.core.install(self.model)
+        prev = os.environ.get("LIVECTL_GRAPH_LEVEL")
+        os.environ["LIVECTL_GRAPH_LEVEL"] = "off"
+        try:
+            self.core.install(self.model)
+        finally:
+            if prev is None:
+                os.environ.pop("LIVECTL_GRAPH_LEVEL", None)
+            else:
+                os.environ["LIVECTL_GRAPH_LEVEL"] = prev
         self.pool = PoolAdapter(self.model)
         sub = Core("toy")
         sub.install(self.model, self.pool)

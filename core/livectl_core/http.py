@@ -30,9 +30,6 @@ models next to the engine's own.  The table lives in the HTTP process (one API s
 import asyncio
 import json
 
-from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import JSONResponse, StreamingResponse
-
 
 def _merge(results):
     oks = [r for r in results if r.get("ok")]
@@ -138,17 +135,22 @@ class VirtualModelMiddleware:
                     if msg.get("more_body", False):
                         return
                     raw = b"".join(parts)
-                    try:
-                        d = json.loads(raw)
-                        base = (d.get("data") or [{}])[0]
-                        for vm in VIRTUAL.values():
-                            d.setdefault("data", []).append(
-                                {"id": vm["name"], "object": "model", "created": base.get("created", 0),
-                                 "owned_by": "livectl", "root": vm["model"], "parent": vm["model"],
-                                 "livectl": {"virtual": True, "profile": vm["profile"]}})
-                        raw = json.dumps(d).encode()
-                    except Exception:
-                        pass
+                    hdrs = start[0].get("headers", []) if start[0] else []
+                    plain_200 = (start[0] or {}).get("status") == 200 and not any(
+                        k.lower() == b"content-encoding" for k, _ in hdrs)
+                    if plain_200:
+                        try:
+                            d = json.loads(raw)
+                            if isinstance(d, dict) and isinstance(d.get("data"), list):
+                                base = (d["data"] or [{}])[0]
+                                for vm in VIRTUAL.values():
+                                    d["data"].append(
+                                        {"id": vm["name"], "object": "model", "created": base.get("created", 0),
+                                         "owned_by": "livectl", "root": vm["model"], "parent": vm["model"],
+                                         "livectl": {"virtual": True, "profile": vm["profile"]}})
+                                raw = json.dumps(d).encode()
+                        except Exception:
+                            pass
                     st = dict(start[0])
                     st["headers"] = [(k, v) for k, v in st.get("headers", []) if k.lower() != b"content-length"] + \
                         [(b"content-length", str(len(raw)).encode())]
@@ -162,6 +164,8 @@ class VirtualModelMiddleware:
 
 def build_router(rpc, engine):
     """rpc: async (payload: dict) -> list[dict], one per worker / rank."""
+    from fastapi import APIRouter, HTTPException, Request
+    from fastapi.responses import JSONResponse, StreamingResponse
     router = APIRouter(prefix="/livectl")
 
     async def call(payload):

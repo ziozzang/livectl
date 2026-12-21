@@ -288,7 +288,7 @@ def run_rank(model, out, rank, err):
         err[rank] = f"{type(e).__name__}: {e}\n{traceback.format_exc()[-1500:]}"
 
 
-def test_tp2_matches_tp1_and_ranks_agree():
+def run_tp2_sim():
     full = Toy(1, 0, Group(1)).eval()
     ref, err = {}, {}
     run_rank(full, ref, 0, err)
@@ -321,6 +321,10 @@ def test_tp2_matches_tp1_and_ranks_agree():
             "max_diff_tp2_vs_tp1": max(float((out[0]["h"][k] - ref[0]["h"][k]).abs().max()) for k in REQS)}
 
 
+def test_tp2_matches_tp1_and_ranks_agree():
+    run_tp2_sim()
+
+
 if __name__ == "__main__":
-    info = test_tp2_matches_tp1_and_ranks_agree()
+    info = run_tp2_sim()
     print("TP=2 simulation: ranks bit-identical, probes identical, TP=2 == TP=1 (1e-9):", json.dumps(info))
