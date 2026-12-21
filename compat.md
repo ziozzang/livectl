@@ -59,6 +59,25 @@ run in graph mode.
 | refusals (loops, unrecorded decision site, level too low, full bank, row overflow) are explicit errors | all | all |
 | requests without a profile vs a server without the plugin (24 prompts, top-20 log-probs of every step) | level `probe`: bit-identical; `steer` / `full`: not bit-identical (first-token log-prob difference: mean 0.08, max 0.44; same 40-token text for 17/24) | bit-identical at every level |
 
+### Layer loops in graph mode (vLLM 0.35.0 only)
+
+Gemma 4 E4B, one A100 80 GB, temperature 0, top-20 log-probs of every step. "eager server" = the same plugin
+with `--enforce-eager` (the eager controller); "plugin-free" = the same vLLM without the plugin.
+
+| check | result |
+|---|---|
+| looping requests vs the eager server: 10 loop specs (plain, `mhc_beta` birkhoff / anchor, sharpening, KV-source layers, KV-shared layers, a block across the first KV-shared layer, two blocks) x 8 prompts x 32 tokens | tokens and log-probs bit-identical 80/80 (2,560/2,560 steps), at levels `off`, `probe`, `steer` |
+| the same with the sub-batch decode step replayed from its CUDA graph | bit-identical to the eagerly computed sub-batch and to the eager server |
+| `adaptive_loops` (always / never / median threshold) and `dynamic_loops` with `timing: next` (threshold rule, two rules choosing 2 or 3 passes, live control) vs the eager server | bit-identical for every triggered loop and every per-token case (prefill scores identical; pass count follows the previous token's score 184/184 on both); untriggered adaptive requests: same text 8/8, not bit-identical (they return to the recorded pass) |
+| a profile with a loop, a vector and a monitor at level `steer` vs the eager server | bit-identical 8/8 |
+| requests without livectl options vs plugin-free, one at a time, 24 prompts x 64 tokens | bit-identical 1,536/1,536 steps (levels `off`, `probe`) |
+| fixed batch (offline engine) of 8 looping (6 schedules) + 8 plain requests: plain rows vs plugin-free | bit-identical 8/8, twice |
+| KV capacity reported by vLLM | 918,934 tokens at level `off` = plugin-free (917,790 at `probe`, 914,928 at `steer`: the recorded operations' memory) |
+| prompt longer than one prefill step (2,802 tokens, chunked) with a loop: token-by-token decode vs one-shot prefill | top-1 agrees at every checked step; log-prob difference within the plain model's |
+| loop pool full (`LIVECTL_LOOP_POOL_TOKENS=2048`, 16 concurrent long requests) | 8 served, 8 fail with an error naming the variable; plain requests served meanwhile |
+| loop rule with `timing: same`, a schedule above the visit cap, an unknown loop key | HTTP 400 each |
+| `tests/test_subbatch_unit.py` (no engine) | passes |
+
 What graph mode relies on, beyond the eager-mode list below:
 
 | assumption | where it comes from | if it breaks |
