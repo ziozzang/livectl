@@ -348,6 +348,8 @@ tokens, levels `off`, `probe` and `steer`; and inside a fixed batch with 8 loopi
 With `--enable-lora` the sub-batch maps its own rows to adapters (vLLM: `_set_active_loras` for the sub-batch
 rows, restored before the batch's logits; SGLang: `lora_manager.prepare_lora_batch` on the sub-batch), so a
 request can use an adapter, a steering profile and a loop at once. Sub-batch steps with adapter rows run eagerly.
+Tested on vLLM 0.35.0 only: SGLang 1.0.1 does not load a LoRA adapter for Gemma 4 E4B at all (its LoRA buffers
+assume one `head_dim` for all layers; the server stops at start-up), so the SGLang path is untested.
 Note that LoRA kernels of both engines are not bit-for-bit reproducible from run to run (vLLM 0.35.0 measured:
 the same fixed batch twice gives different log-probs for some adapter rows; rows without an adapter are
 identical), so comparisons involving adapter rows can only be made up to that noise.
