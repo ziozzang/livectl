@@ -27,6 +27,7 @@ Request example:
 import json
 import logging
 import multiprocessing
+import os
 import sys
 import threading
 from http import HTTPStatus
@@ -121,6 +122,25 @@ def _before_init_graphs(self, *args, **kwargs):
     return None
 
 
+def _after_init_graphs(result, self, *args, **kwargs):
+    """Graph mode: attach the eager controller for sub-batch requests (layer loops; see subrun.py) once SGLang has
+    captured its CUDA graphs, so its Python hooks are not part of any recording."""
+    if CORE.mode == "graph" and CORE.sub is None and os.environ.get("LIVECTL_GRAPH_LOOPS", "1") != "0":
+        sa = getattr(self, "server_args", None)
+        if int(getattr(sa, "pp_size", 1) or 1) > 1:
+            CORE.sub_unavailable = "graph-mode layer loops do not support pipeline parallelism (pp_size > 1)"
+            log.warning("livectl: %s", CORE.sub_unavailable)
+            return None
+        from .subrun import SglPoolLayers, SubRunner
+        layers = SglPoolLayers(self.model, self)
+        sub = Core("sglang")
+        sub.install(self.model, layers)
+        CORE.attach_sub(sub, SubRunner(self, sub, layers))
+        log.info("livectl: graph-mode sub-batch attached (%d layers, %s)", sub.loop.n,
+                 json.dumps(CORE.subrun.describe()))
+    return None
+
+
 def _selftest(orig, runner, forward_batch, a, kw):
     """Runs on the first forward pass of each kind -- prefill ("extend") and decode -- which SGLang's start-up
     warm-up request provides: the same batch is run three more times (plain, lightly steered, with a small layer
@@ -171,14 +191,25 @@ def _around_forward(orig, self, forward_batch, *a, **kw):
                 if pfx is None and getattr(forward_batch, "extend_prefix_lens", None) is not None:
                     pfx = forward_batch.extend_prefix_lens.tolist()
             T = ends[-1] if ends else 0
-            rows, s = [], 0
+            rows, sub_rows, s = [], [], 0
+            fin = getattr(forward_batch, "extend_is_final_cpu", None)
             for i, r in enumerate(rids):
-                if r in CORE.req:
-                    rows.append((r, i, s, ends[i], "decode" if decode else "prefill",
-                                 int(pfx[i]) if pfx is not None else 0))
+                rs = CORE.req.get(r)
+                if rs is not None and not rs.sub_done:
+                    ph = "decode" if decode else ("prefill" if fin is None or fin[i] else "prefill_partial")
+                    (sub_rows if rs.sub else rows).append((r, i, s, ends[i], ph,
+                                                           int(pfx[i]) if pfx is not None else 0))
                 s = ends[i]
-            CORE.begin_pass(rows, T, T, len(rids))
-            active = CORE.batch is not None
+            if CORE.mode == "graph":
+                CORE.sub_begin(sub_rows)
+                if rows:
+                    CORE.begin_pass(rows, T, T, len(rids))
+                else:
+                    CORE.idle_pass()
+                active = CORE.batch is not None or bool(sub_rows)
+            else:
+                CORE.begin_pass(rows, T, T, len(rids))
+                active = CORE.batch is not None
     if not active:
         if CORE.batch is not None or CORE.loop.lp is not None:
             CORE.abort_pass()
@@ -187,8 +218,14 @@ def _around_forward(orig, self, forward_batch, *a, **kw):
         out = orig(self, forward_batch, *a, **kw)
     except BaseException:
         CORE.abort_pass()
+        if CORE.mode == "graph":
+            CORE.sub_begin([])
         raise
-    CORE.end_pass()
+    if CORE.batch is not None:
+        CORE.end_pass()
+    if CORE.mode == "graph" and CORE._sub_rows:
+        lo = getattr(out, "logits_output", out)
+        CORE.sub_run(forward_batch, lo.next_token_logits, lambda b: b)
     return out
 
 
@@ -203,7 +240,7 @@ def _before_result(self, batch, result, *a, **kw):
         # a result of this request was produced but we never saw its forward pass (the wrap did not run): fail it
         for req in batch.reqs:
             rs = CORE.req.get(req.rid)
-            if rs is not None and rs.prof is not None and rs.failed is None:
+            if rs is not None and rs.prof is not None and rs.failed is None and not rs.sub_done:
                 if CORE.observed(rs) <= rs.seen:
                     CORE._fail(rs, "livectl_hook_not_fired",
                                "livectl: the forward pass of this request was not observed")
@@ -351,6 +388,7 @@ def register():
         HookRegistry.register(S + "process_batch_result", _after_result, HookType.AFTER)
         HookRegistry.register(S + "handle_rpc_request", _around_rpc, HookType.AROUND)
         HookRegistry.register(M + "init_cuda_graphs", _before_init_graphs, HookType.BEFORE)
+        HookRegistry.register(M + "init_cuda_graphs", _after_init_graphs, HookType.AFTER)
         HookRegistry.register(M + "forward", _around_forward, HookType.AROUND)
         HookRegistry.register(M + "sample", _around_sample, HookType.AROUND)
         _ST["registered"] = True

@@ -312,7 +312,9 @@ class LoopEngine:
             try:
                 for p in range(plan.passes, repeats):
                     for l in owners:
-                        plan.caches[(l, p)] = self.adapter.alloc(l)
+                        # an adapter whose visit handles name a pass (SGLang sub-batch) is told which one
+                        plan.caches[(l, p)] = self.adapter.alloc(l, p) if getattr(
+                            self.adapter, "alloc_takes_pass", False) else self.adapter.alloc(l)
                         done.append((l, p))
             except Exception as e:      # typically CUDA out of memory
                 for k in done:

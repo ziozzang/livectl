@@ -876,8 +876,9 @@ class GraphCore(Core):
             if self.sub is None:
                 rs = super().add_request(key, {k: v for k, v in args.items() if k != K_LOOPS}, eos)
                 if rs is not None:
-                    self._fail(rs, "validation_error", "livectl: layer loops are not available yet (the "
-                                                       "sub-batch controller is attached after the warm-up)")
+                    why = getattr(self, "sub_unavailable", None) or (
+                        "layer loops are not available yet (the sub-batch controller is attached after the warm-up)")
+                    self._fail(rs, "validation_error", "livectl: " + why)
                 return rs
             rs = self.sub.add_request(key, args, eos)
             if rs is not None:

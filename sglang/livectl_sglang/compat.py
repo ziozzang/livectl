@@ -25,6 +25,23 @@ SYMBOLS = [
         "read the complete residual stream between layers"),
     Sym("sglang.srt.layers.layer_boundary.residual.batch:set_written", ("hidden_states", "forward_batch"),
         "hand a tensor to the next layer as the written residual stream (layer loops)"),
+    # graph-mode layer loops (subrun.py)
+    Sym(M + ".model_context", why="graph-mode loops: run the sub-batch in the runner's model scope"),
+    Sym("sglang.srt.model_executor.forward_context:ForwardContext", why="graph-mode loops: context of the sub-batch"),
+    Sym("sglang.srt.model_executor.forward_context:forward_context", ("ctx", "forward_batch")),
+    Sym("sglang.srt.runtime_context:get_forward", why="graph-mode loops: per-forward flags of the sub-batch"),
+    Sym("sglang.srt.model_executor.forward_batch_info:ForwardBatch",
+        why="graph-mode loops: the sub-batch is a ForwardBatch cut to the looping requests"),
+    Sym("sglang.srt.mem_cache.memory_pool:ReqToTokenPool.alloc_rows", ("need_size",),
+        "graph-mode loops: one request-table row per extra pass of a looping request"),
+    Sym("sglang.srt.mem_cache.memory_pool:ReqToTokenPool.free_rows", ("indices",)),
+    Sym("sglang.srt.mem_cache.memory_pool:ReqToTokenPool.write", ("indices", "values")),
+    Sym("sglang.srt.mem_cache.allocator.base:BaseTokenToKVPoolAllocator.alloc", ("need_size",),
+        "graph-mode loops: KV slots of the extra passes, from SGLang's own pool"),
+    Sym("sglang.srt.mem_cache.allocator.base:BaseTokenToKVPoolAllocator.free", ("free_index",)),
+    Sym("sglang.srt.mem_cache.kv.alloc.runner_ids:RunnerIds.own_plan", ("forward_batch",),
+        "graph-mode loops: write ids of the sub-batch and of each extra pass"),
+    Sym("sglang.srt.mem_cache.kv.alloc.iteration_ids:IterationIds.bind", ("batch", "reader")),
 ]
 
 # Decoder-layer call contract: parameter names the loop replay passes by keyword.
