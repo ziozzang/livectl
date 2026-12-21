@@ -71,10 +71,10 @@ import time
 import numpy as np
 import torch
 
-from .core import CAPTURE_STEPS_MAX, K_LOOPS, Core, SelfTestError, _Batch, _expand_sites, _Group
+from .core import CAPTURE_STEPS_MAX, K_LOOPS, K_PROFILE, Core, SelfTestError, _Batch, _expand_sites, _Group
 from .loops import LoopError
 
-LEVELS = ("probe", "steer", "full")
+LEVELS = ("off", "probe", "steer", "full")
 MAX_PENDING = 8          # passes whose read-back may be queued at once
 
 
@@ -130,7 +130,13 @@ class GraphConfig:
 
     def marker(self):
         """Identifies what the recording contains (part of the engine's compile-cache key)."""
-        return "livectl-graph:" + json.dumps(self.describe(), sort_keys=True)
+        return "livectl-graph:" + json.dumps(dict(self.describe(), hook=2), sort_keys=True)
+
+
+# True while the eager sub-batch runs (graph.py docstring, "Sub-batch").  The recorded hooks then do nothing: the
+# sub-batch is computed by the eager controller's own hooks.  Read at trace time as False, i.e. it adds nothing to
+# the recording.
+SUB_ACTIVE = [False]
 
 
 # ------------------------------------------------------------------ the recorded part ----
@@ -142,6 +148,8 @@ def _graph_site(mod, inp, out):
     traced by torch.compile, or replayed from a CUDA graph.  The Python branches depend only on constants set at
     install time.  Buffers are separate tensors that are only read or overwritten as a whole (the compiler keeps
     such writes as they are); the compiler fuses the small operations into the surrounding kernels."""
+    if SUB_ACTIVE[0]:
+        return None
     is_tuple = isinstance(out, (tuple, list))
     o = out[0] if is_tuple else out
     if o.dim() != 2:
@@ -188,6 +196,8 @@ def _capture_site(mod, inp, out):
     slices of contiguous ones, and the vector part of the steering sum is computed for a whole run of sites at
     once.  Coefficients only change at decision sites (same-token rules), so the runs are: the steered sites
     before the first decision site, then from each decision site up to the next one."""
+    if SUB_ACTIVE[0]:
+        return None
     is_tuple = isinstance(out, (tuple, list))
     o = out[0] if is_tuple else out
     if o.dim() != 2:
@@ -501,6 +511,12 @@ class GraphCore(Core):
         # return to the neutral state; waiting for the numbers right after the pass ("wait": the step's sampling
         # depends on them) or at the start of the next pass ("wait_deferred"); the per-request decisions
         self.perf = {"passes": 0, "begin": 0.0, "queue": 0.0, "wait": 0.0, "wait_deferred": 0.0, "decide": 0.0}
+        # sub-batch (layer loops): an eager controller for the requests that need one, attached after warm-up
+        self.sub = None
+        self.subrun = None
+        self._sub_rows = None              # this step: {request key: (batch index, start, end, phase, prefix)}
+        self._sub_ops = []                 # this step: [(logits rows, eager controller logit operations)]
+        self._sub_forced = []              # this step: [(logits row, eos)] of sub-batch requests that failed early
 
     # ---------------------------------------------------------------- install ----
 
@@ -518,16 +534,127 @@ class GraphCore(Core):
         hidden = self._hidden_size(model, mods[0])
         self.hidden = hidden
         self.cfg = GraphConfig.from_env(max_tokens, compiled=compiled)
-        self.gs = GraphSites(self.cfg, keys, mods, p.device, p.dtype, hidden)
-        self.gs.install()
+        if self.cfg.level != "off":
+            self.gs = GraphSites(self.cfg, keys, mods, p.device, p.dtype, hidden)
+            self.gs.install()
         self.installed = True
         self.null_profile = self._build_profile({"name": "-"}, allow_empty=True)
+        gs = self.gs
         self.info.update({"n_sites": len(keys), "n_layers": 0, "dtype": str(p.dtype), "device": str(p.device),
                           "model_class": type(model).__name__, "graph": dict(
-                              self.cfg.describe(), n_steer_sites=len(self.gs.steer_set),
-                              n_cond_sites=len(self.gs.cond_set), compiled=self.cfg.compiled,
-                              decide_sites=[f"{keys[d][0]}.{keys[d][1]}" for d in self.gs.decide])})
+                              self.cfg.describe(), n_steer_sites=len(gs.steer_set) if gs else 0,
+                              n_cond_sites=len(gs.cond_set) if gs else 0, compiled=self.cfg.compiled,
+                              decide_sites=[f"{keys[d][0]}.{keys[d][1]}" for d in gs.decide] if gs else [])})
         return self.info
+
+    # ------------------------------------------------------------------ sub-batch ----
+
+    def attach_sub(self, sub, subrun):
+        """Attach the eager controller that serves sub-batch requests (layer loops, and at level `off` every
+        profile).  `sub` is a Core installed on the same model with a layer adapter whose per-visit caches live
+        in a pool of their own; `subrun` is the engine adapter that runs one step's sub-batches
+        (`run(rows, groups) -> [(logits rows, logit operations)]`, `release(key)`).  The two controllers share
+        the profile registry, the request table and the id maps, so registration, live control and traces work
+        the same for both kinds of request."""
+        sub.profiles = self.profiles
+        sub.req, sub.by_id, sub.done, sub.pending_ctl, sub.refs = self.req, self.by_id, self.done, \
+            self.pending_ctl, self.refs
+        self.loop = sub.loop               # loop plans of profiles registered here are those of the sub-batch
+        self.sub, self.subrun = sub, subrun
+        self.info["sub_batch"] = {"layers": sub.loop.n, "pool": subrun.describe()}
+
+    def _needs_sub(self, spec):
+        return bool(self.cfg is not None and self.cfg.level == "off") or any(
+            spec.get(k) for k in ("layer_loops", "dynamic_loops", "adaptive_loops")) or any(
+            r.get("do") == "loop" for r in spec.get("rules") or [])
+
+    def sub_begin(self, rows):
+        """rows: [(key, batch index, start, end, phase, prefix)] of sub-batch requests in this step."""
+        self._sub_rows = {r[0]: (r[1], r[2], r[3], r[4], r[5] if len(r) > 5 else 0) for r in rows} or None
+        self._sub_ops, self._sub_forced = [], []
+
+    def sub_run(self, ib, hidden_states, logit_row):
+        """Run this step's sub-batches.  logit_row(batch index) -> row of the logits tensor of that request."""
+        rows, self._sub_rows = self._sub_rows, None
+        if not rows:
+            return
+        groups = {}
+        for key in rows:
+            rs = self.req.get(key)
+            if rs is None or rs.failed is not None:
+                if rs is not None:
+                    self._sub_forced.append((logit_row(rows[key][0]), rs.eos))
+                continue
+            sched = tuple(sorted((rl.plan.key, rl.repeats, rl.dynamic) for rl in rs.loops)) + \
+                (("adaptive",) if rs.adaptive_pending else ())
+            groups.setdefault(sched, []).append(key)
+        if not groups:
+            return
+        SUB_ACTIVE[0] = True
+        try:
+            res, failed = self.subrun.run(ib, hidden_states, rows, list(groups.values()))
+        finally:
+            SUB_ACTIVE[0] = False
+        for key, msg in failed:
+            rs = self.req.get(key)
+            if rs is not None:
+                self.sub._fail(rs, "livectl_loop_pool", msg)
+                self._sub_forced.append((logit_row(rows[key][0]), rs.eos))
+        for b_idx, ops in res:
+            if ops is not None:
+                self._sub_ops.append(([logit_row(int(b)) for b in b_idx], ops))
+        # a request left without any loop (an adaptive loop that did not trigger, or a loop spec that is a no-op)
+        # has nothing for the sub-batch to do: it continues in the recorded pass like any other request (its
+        # later steps are not traced)
+        for key in rows:
+            rs = self.req.get(key)
+            if rs is not None and rs.failed is None and self._may_leave_sub(rs):
+                rs.sub_done = True
+                self.subrun.release(key)
+                self.counters["sub_left"] = self.counters.get("sub_left", 0) + 1
+
+    @staticmethod
+    def _may_leave_sub(rs):
+        p = rs.prof
+        if p is None or rs.loops or rs.adaptive_pending or p.dyn or p.n_vec or p.rules or rs.armed or rs.force \
+                or rs.score or rs.capture_steps is not None or rs.stop:
+            return False
+        if not p.monitors:              # e.g. lc_loops that normalise to no loop at all
+            return True
+        # an adaptive loop that did not trigger; its monitors only flag
+        return rs.adaptive is not None and all(m["action"] == "flag" for m in p.monitors)
+
+    @property
+    def has_logit_ops(self):
+        return self._logit_ops is not None or bool(self._sub_ops) or bool(self._sub_forced)
+
+    def apply_logits(self, logits):
+        Core.apply_logits(self, logits)
+        ops, self._sub_ops = self._sub_ops, []
+        for rows, op in ops:
+            idx = torch.tensor(rows, device=logits.device, dtype=torch.long)
+            part = logits.index_select(0, idx)
+            self.sub._logit_ops = op
+            self.sub.apply_logits(part)
+            logits.index_copy_(0, idx, part)
+        forced, self._sub_forced = self._sub_forced, []
+        if forced:
+            idx = torch.tensor([r for r, _ in forced], device=logits.device, dtype=torch.long)
+            eos = torch.tensor([e for _, e in forced], device=logits.device, dtype=torch.long)
+            logits[idx] = float("-inf")
+            logits[idx, eos] = 0.0
+
+    def take_failed(self):
+        f = super().take_failed()
+        if self.sub is not None:
+            f.update(self.sub.take_failed())
+        return f
+
+    def take_stops(self):
+        f = super().take_stops()
+        if self.sub is not None:
+            f.update(self.sub.take_stops())
+        return f
 
     @staticmethod
     def _hidden_size(model, site_mod):
@@ -544,14 +671,18 @@ class GraphCore(Core):
     # ---------------------------------------------------------------- profiles ----
 
     def _build_profile(self, spec, allow_empty=False):
-        for k in ("layer_loops", "dynamic_loops", "adaptive_loops"):
-            if spec.get(k):
-                raise GraphUnsupported(
-                    f"graph mode: '{k}' is not available -- a layer loop changes which layer runs next, which a "
-                    f"recorded forward pass cannot do. Run the engine in eager mode for layer loops.")
-        if any(r.get("do") == "loop" for r in spec.get("rules") or []):
-            raise GraphUnsupported("graph mode: rules with do=loop are not available (layer loops need eager mode)")
+        if self.cfg is not None and self._needs_sub(spec) and not (allow_empty and spec.get("name") == "-"):
+            # served by the eager sub-batch: built as in eager mode, nothing is recorded for it
+            if self.sub is None:
+                raise GraphUnsupported("graph mode: layer loops are not ready yet (the sub-batch controller is "
+                                       "attached after the engine's warm-up)")
+            self._check_sub_spec(spec)
+            p = super()._build_profile(spec, allow_empty=allow_empty)
+            p.sub = True
+            p.g_refs, p.g_users, p.g_dropped = [], 0, False
+            return p
         p = super()._build_profile(spec, allow_empty=allow_empty)
+        p.sub = False
         p.g_refs, p.g_users, p.g_dropped = [], 0, False
         try:
             self._graph_tables(p)
@@ -706,6 +837,16 @@ class GraphCore(Core):
         # a block decision changes what this very step samples, so its read-back cannot be postponed
         p.g_sync = any(m["action"] == "block" for m in p.monitors) or any(r["do"] == "block" for r in p.rules)
 
+    def _check_sub_spec(self, spec):
+        """Graph mode decides per-token loop rules after the step (one token later), as the vector rules; a
+        rule that decides inside the forward pass is refused rather than run differently."""
+        for r in spec.get("rules") or []:
+            if r.get("do") == "loop" and r.get("timing", "next") == "same" and \
+                    os.environ.get("LIVECTL_GRAPH_LOOP_SAME") != "1":
+                raise GraphUnsupported(f"graph mode: loop rule {r.get('name')!r} has timing=same (decide inside the "
+                                       f"forward pass); use timing=next (applied from the next token) or the eager "
+                                       f"mode")
+
     def _release_slots(self, p):
         for bank, slot in getattr(p, "g_refs", ()):
             bank.release(slot)
@@ -719,6 +860,9 @@ class GraphCore(Core):
 
     def _describe(self, p, **extra):
         d = super()._describe(p, **extra)
+        if getattr(p, "sub", False):
+            d["graph"] = {"sub_batch": True}
+            return d
         d["graph"] = {"vector_slots": list(p.g_vslot), "cond_slots": [c for _, c, _ in p.g_cond],
                       "same_slots": {p.rules[ri]["name"]: v[1] for ri, v in p.g_same.items()}}
         return d
@@ -726,6 +870,20 @@ class GraphCore(Core):
     # ------------------------------------------------------------------- requests ----
 
     def add_request(self, key, args, eos=1):
+        name = args.get(K_PROFILE)
+        prof = self.profiles.get(name) if name else None
+        if args.get(K_LOOPS) is not None or getattr(prof, "sub", False) or (
+                self.cfg is not None and self.cfg.level == "off"):
+            if self.sub is None:
+                rs = super().add_request(key, {k: v for k, v in args.items() if k != K_LOOPS}, eos)
+                if rs is not None:
+                    self._fail(rs, "validation_error", "livectl: layer loops are not available yet (the "
+                                                       "sub-batch controller is attached after the warm-up)")
+                return rs
+            rs = self.sub.add_request(key, args, eos)
+            if rs is not None:
+                rs.sub = True
+            return rs
         rs = super().add_request(key, args, eos)
         if rs is None:
             return None
@@ -736,10 +894,15 @@ class GraphCore(Core):
 
     def _attach_extras(self, rs, args):
         if args.get(K_LOOPS) is not None:
-            raise LoopError("lc_loops is not available in graph mode (layer loops need the engine's eager mode)")
+            raise LoopError("lc_loops: internal routing error (graph-mode loop requests are served by the sub-batch)")
         super()._attach_extras(rs, args)
 
     def finish_request(self, key):
+        rs = self.req.get(key)
+        if rs is not None and rs.sub:
+            self.sub.finish_request(key)
+            self.subrun.release(key)
+            return
         if key in self._pend_n:
             self._drain()
         rs = self.req.get(key)
@@ -1050,7 +1213,12 @@ class GraphCore(Core):
         with self.lock:
             # the engine polls "take_events" every step: it must not wait for a pass that is still running
             self._drain(nowait=payload.get("op") == "take_events")
+            if self.sub is not None and self.sub.acks:
+                self.acks.extend(self.sub.acks)
+                self.sub.acks = []
         out = super().handle(payload)
+        if payload.get("op") == "status" and out.get("ok") and self.subrun is not None:
+            out["result"]["sub_batch"] = dict(self.subrun.status(), counters_eager=dict(self.sub.counters))
         if payload.get("op") == "status" and out.get("ok") and self.gs is not None:
             gs = self.gs
             out["result"]["graph_banks"] = {"vectors": [gs.vbank.used(), gs.vbank.n],
@@ -1078,6 +1246,10 @@ class GraphCore(Core):
             raise SelfTestError("livectl self-test: hooks were not installed")
         self._drain()
         gs, cfg = self.gs, self.cfg
+        if gs is None:                     # level off: nothing is recorded
+            self.selftest_report = {"mode": "graph", "level": cfg.level, "ok": True, "recorded_ops": 0}
+            run()
+            return self.selftest_report
         gs.staging_ready()
         S = gs.S
         rep = {"mode": "graph", "level": cfg.level, "sites": S, "ok": False}

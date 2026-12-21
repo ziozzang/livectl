@@ -121,6 +121,21 @@ Wrapped methods (all in `vllm/livectl_vllm/patches.py`; the original is always c
 | `EngineCore.collective_rpc(method, timeout, args, kwargs)` | mirror profile digests |
 | `vllm.v1.core.sched.scheduler.Scheduler.update_from_output`, `.finish_requests`, `.requests` | report failures / stops (`EngineCoreOutput`, `EngineCoreOutputs`, `FinishReason`, `RequestStatus`, `vllm.outputs.RequestError`) |
 
+Additionally used by graph-mode layer loops (`vllm/livectl_vllm/subrun.py`, checked at load):
+
+| symbol | used for |
+|---|---|
+| `GPUModelRunner.prepare_attn(input_batch)` (wrapped) | keep the step's block tables and slot mappings for the sub-batch |
+| `vllm.v1.worker.gpu.attn_utils.build_attn_metadata(...)` | attention metadata of the sub-batch rows |
+| `vllm.forward_context.set_forward_context(..., skip_compiled=True)`, `get_forward_context()` | run the model's own forward uncompiled for the sub-batch; swap a layer's metadata / slot mapping for an extra visit |
+| `AttentionGroup.kernel_block_size`, `KVCacheConfig.kv_cache_groups[*].block_size / layer_names` | pool block numbering per KV-cache group |
+| `Attention.kv_cache` as a per-layer view `[blocks, heads, tokens per block, 2 x head size]` (checked) | shape of the pool tensors |
+| attention metadata is a dataclass with `block_table` and `slot_mapping` (checked; vLLM's Triton backend, the one Gemma 4 uses) | the extra visits' metadata = the step's metadata with the pool's block table |
+| input batch fields `seq_lens`, `seq_lens_cpu_upper_bound`, `num_computed_tokens_np`, `positions`, `input_ids`, `prompt_lens`, `idx_mapping_np`, `cu_num_logits_np` | sub-batch inputs |
+| `model.embed_input_ids(ids)` and `model(input_ids=, positions=, intermediate_tensors=, inputs_embeds=)` | the sub-batch forward (text inputs) |
+| `platform.get_default_ir_op_priority(config with compilation off)`, `IrOpPriorityConfig.set_priority()` | the sub-batch uses the operation kernels of an uncompiled model (this makes it bit-identical to the eager-mode server) |
+| `vllm.model_executor.layers.attention` Triton kernels accept a metadata `max_seq_len` of `max_model_len` at CUDA-graph capture (as vLLM's own FULL graphs) | recorded sub-batch decode steps |
+
 Model internals used by layer loops (`vllm/livectl_vllm/layers.py`):
 
 | assumption | where it comes from |
@@ -167,7 +182,7 @@ layer `i + 1` at the end of layer `i`; fixed in its v0.10.3 by taking the next *
 | engine path | cross-layer fusion? | effect on loops |
 |---|---|---|
 | vLLM Gemma 4, eager | none: each layer applies its own four norms; `residual` is not carried between layers | safe |
-| vLLM compiled / CUDA-graph mode | the whole stack is one traced graph | layer loops are refused (graph mode has no loops); with the eager controller forced, hooks do not run → self-test fails |
+| vLLM compiled / CUDA-graph mode | the whole stack is one traced graph | loops run on the sub-batch, which calls the model's own uncompiled forward (`skip_compiled`), i.e. the eager path above; the recording itself is not touched |
 | SGLang Gemma 4, eager, regular path | norm fusions exist (`gemma_qkv_rmsnorm`, `gemma_fused_add_rmsnorm`, `gemma_rmsnorm_residual_scalar`) but each uses the norms of the layer being executed; every layer writes the full residual stream at its exit | safe, with two consequences handled by the adapter: the stream object must be re-written through the accessor, and inputs are mutated in place |
 | SGLang `SGLANG_GEMMA4_AR_FUSION=1` (`Gemma4TextModel._forward_ar_fusion`) | **yes** — the end of layer `idx` is fused with `layers[idx + 1].input_layernorm`, and decoder-layer modules are not called at all | not supported: layer hooks do not fire, so the self-test / per-pass check turns it into an error. (SGLang itself disables this path for models with per-layer embeddings such as E4B, and for TP = 1 quantisation layouts it does not match.) |
 | SGLang models without per-layer embeddings | `post_feedforward_layernorm` is folded into `gemma_rmsnorm_residual_scalar`, so the `mlp` probe site module is never called | probes on `mlp` sites are reported as "hooks did not fire" (an error, not a silent miss) |

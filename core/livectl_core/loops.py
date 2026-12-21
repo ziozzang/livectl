@@ -154,8 +154,9 @@ def sharpen_delta(delta, eps, gain):
 def mix_weights(beta, like):
     """(1 - beta, beta) as scalars of the activation dtype.  mlxcel forms both in float32 first."""
     b = np.float32(beta)
-    wa = torch.tensor(float(np.float32(1.0) - b), dtype=torch.float32).to(device=like.device, dtype=like.dtype)
-    wr = torch.tensor(float(b), dtype=torch.float32).to(device=like.device, dtype=like.dtype)
+    # made on the device (no host -> device copy), so the loop can be recorded into a CUDA graph
+    wa = torch.full((), float(np.float32(1.0) - b), dtype=torch.float32, device=like.device).to(like.dtype)
+    wr = torch.full((), float(b), dtype=torch.float32, device=like.device).to(like.dtype)
     return wa, wr
 
 
@@ -245,7 +246,11 @@ class LoopPass:
         if self.all_rows:
             v += 1.0
         elif bs:
-            v[torch.tensor(sorted(bs), device=self.device, dtype=torch.long)] = 1.0
+            if len(bs) == self.R:
+                v.fill_(1.0)
+            else:
+                for b in sorted(bs):       # fills on the device (no host -> device copy: CUDA-graph safe)
+                    v[b] = 1.0
         return v
 
 

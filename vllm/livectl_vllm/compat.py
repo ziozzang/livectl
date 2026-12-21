@@ -33,11 +33,26 @@ SYMBOLS = [
         "the KV cache is read from `Attention.kv_cache` at call time; loops rebind it per visit"),
     Sym("vllm.model_executor.layers.attention.attention:get_attention_context", ("layer_name",),
         "confirms the per-call `attn_layer.kv_cache` lookup the per-visit caches rely on"),
+    # graph-mode layer loops (subrun.py)
+    Sym(R + ".prepare_attn", ("input_batch",), "graph-mode loops: keep the step's block tables and slot mappings"),
+    Sym("vllm.v1.worker.gpu.attn_utils:build_attn_metadata",
+        ("attn_groups", "num_reqs", "num_tokens", "query_start_loc_gpu", "query_start_loc_cpu", "max_query_len",
+         "seq_lens", "max_seq_len", "block_tables", "slot_mappings", "kv_cache_config", "seq_lens_cpu_upper_bound",
+         "positions", "is_prefilling", "rswa_prefix_lens", "req_idx"),
+        "graph-mode loops: attention metadata of the eager sub-batch"),
+    Sym("vllm.forward_context:set_forward_context", ("attn_metadata", "vllm_config", "num_tokens",
+                                                      "cudagraph_runtime_mode", "slot_mapping", "skip_compiled"),
+        "graph-mode loops: run the sub-batch through the model's own (uncompiled) forward"),
+    Sym("vllm.forward_context:get_forward_context"),
+    Sym("vllm.v1.worker.utils:AttentionGroup", attrs=("kernel_block_size",)),
 ]
 
 # Fields of the input batch read every pass (checked on the first pass; a missing one stops the engine).
 INPUT_BATCH_FIELDS = ("req_ids", "num_reqs", "num_tokens", "num_tokens_after_padding", "query_start_loc_np",
                       "is_prefilling_np", "num_computed_prefill_tokens_np", "num_scheduled_tokens", "prefill_len_np")
+# ... and those the graph-mode sub-batch reads (subrun.py)
+SUB_BATCH_FIELDS = ("seq_lens", "seq_lens_cpu_upper_bound", "num_computed_tokens_np", "positions", "input_ids",
+                    "prompt_lens", "idx_mapping_np", "cu_num_logits_np")
 
 # Decoder-layer call contract per model class: forward parameter names the loop replay relies on.
 LAYER_PARAMS = ("positions", "hidden_states")

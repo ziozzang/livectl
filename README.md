@@ -21,7 +21,8 @@ Author: Jioh Jung <ziozzang@skku.edu>, Sungkyunkwan University. License: Apache-
 
 > **Status: research tool.** Probing, steering, rules and live control work in the engines' *default* serving
 > configuration (vLLM: torch.compile + CUDA graphs, SGLang: CUDA graphs) — see "Two modes" below. Layer loops
-> need the engines' *eager* mode, which is several times slower. Whatever a server cannot do is refused with an
+> work in vLLM's default configuration too ("Layer loops in graph mode"); on SGLang they still need the eager
+> mode, which is several times slower. Whatever a server cannot do is refused with an
 > error when the profile is registered or the request arrives — a profile is never silently ignored, and the
 > plugin never switches the engine to eager execution on its own.
 
@@ -51,8 +52,11 @@ Uninstalling the packages restores the stock engine; nothing in the engine's fil
 ## Start a server
 
 ```sh
-# default serving configuration (graph mode: probes, steering, rules, live control)
+# default serving configuration (graph mode: probes, steering, rules, live control; vLLM also layer loops)
 VLLM_PLUGINS=livectl vllm serve google/gemma-4-E4B-it --dtype bfloat16          # vLLM 0.35.0
+# loops only, nothing recorded into the engine's forward pass (requests without a loop run exactly as without
+# the plugin, bit for bit, at the same speed)
+VLLM_PLUGINS=livectl LIVECTL_GRAPH_LEVEL=off vllm serve google/gemma-4-E4B-it --dtype bfloat16
 python -m sglang.launch_server --model-path google/gemma-4-E4B-it               # SGLang 1.0.1
 
 # eager configuration (eager mode: everything above plus layer loops; several times slower)
@@ -96,12 +100,13 @@ At start-up the plugin
 | live control of a running request, SSE of probe values | yes | yes |
 | per-profile cache namespace (prefix cache stays on) | yes | yes |
 | captures (`lc_capture`), scoring (`lc_force`, `lc_score`, `lc_ref_*`) | yes | yes |
-| layer loops (`layer_loops`, `adaptive_loops`, `dynamic_loops`, `lc_loops`, rules with `do: loop`) | yes | **no** — a loop changes which layer runs next, which a recorded forward pass cannot do |
+| layer loops (`layer_loops`, `adaptive_loops`, `dynamic_loops`, `lc_loops`, rules with `do: loop`) | yes | **vLLM: yes**, on a separate sub-batch (see "Layer loops in graph mode"); loop rules only with `timing: next`. SGLang: no |
 
 Anything the running server cannot do is answered with an explicit error: HTTP 400 when the profile is
-registered (e.g. a loop in graph mode, conditional steering below level `full`, a same-token rule that would
-have to decide at a site that was not recorded, a full bank), HTTP 400 / 500 on the request (`lc_loops` in graph
-mode; more profile-carrying requests in one forward pass than `LIVECTL_GRAPH_ROWS`).
+registered (e.g. a loop on SGLang in graph mode, a loop rule with `timing: same` in graph mode, conditional
+steering below level `full`, a same-token rule that would have to decide at a site that was not recorded, a full
+bank), HTTP 400 / 500 on the request (`lc_loops` on SGLang in graph mode; more profile-carrying requests in one
+forward pass than `LIVECTL_GRAPH_ROWS`; the loop KV pool is full).
 
 ### What graph mode records
 
@@ -110,7 +115,7 @@ Fixed at server start (changing it means restarting, and on vLLM compiling again
 | variable | default | meaning |
 |---|---|---|
 | `LIVECTL_MODE` | `auto` | `auto`: graph mode when the engine compiles / captures, else eager mode. `eager`, `graph` force one. |
-| `LIVECTL_GRAPH_LEVEL` | `steer` | `probe`: sites only write their output (read-only profiles). `steer`: plus the steering sum and the same-token decision points. `full`: plus per-site probe values for conditional steering (monitor `action: steer`). Lower levels cost less (see "Cost"). |
+| `LIVECTL_GRAPH_LEVEL` | `steer` | `off`: nothing is recorded; every request with a profile is served by the sub-batch (vLLM). `probe`: sites only write their output (read-only profiles). `steer`: plus the steering sum and the same-token decision points. `full`: plus per-site probe values for conditional steering (monitor `action: steer`). Lower levels cost less (see "Cost"). |
 | `LIVECTL_GRAPH_STEER_SITES` | all | sites that can be steered, e.g. `10-30`. Vectors (and same-token decision points) must lie inside. Fewer sites cost less. |
 | `LIVECTL_GRAPH_COND_SITES` | the steer sites | at level `full`: sites with conditional steering |
 | `LIVECTL_GRAPH_SYNC` | off | `1`: evaluate every pass right after it ran (see step 3 below) |
@@ -273,7 +278,40 @@ Rule timing: `next` decides from the whole step and acts from the next token; `s
 seen so far and acts on the current token — for a loop rule that means sites up to the last layer of the block.
 When several loop rules fire, the largest `repeats` wins.
 
-## How looping works here
+## Layer loops in graph mode (vLLM)
+
+A recorded forward pass runs every layer once, in order, for every token row, so a loop cannot be part of it.
+livectl therefore leaves the recording alone and computes looping requests separately:
+
+1. vLLM runs its recorded forward pass for the whole batch, unchanged. A request without a loop is computed
+   exactly as without the plugin: nothing is added to its computation or to its KV cache.
+2. Before sampling, the requests that loop (the **sub-batch**) are computed again on their own token rows with
+   the eager controller (the same code as eager mode, with vLLM's uncompiled operations), and their rows of the
+   output are replaced. Requests with different loop schedules form separate sub-batches, so no request computes
+   a layer visit it does not need. The sub-batch writes every layer's KV for its rows again, so the looping
+   request's cache is consistent with its own computation.
+3. The KV of the extra visits goes to a **separate paged pool** owned by livectl: only sub-batch requests get
+   blocks in it, as many as their length needs (`LIVECTL_LOOP_POOL_TOKENS`, default 65536 tokens of capacity; a
+   pool tensor per extra layer visit, allocated when a loop with that block is first used). vLLM's KV pool is
+   not touched: the number of requests it can hold is the same as without the plugin.
+4. A decode step of a sub-batch with a fixed loop (`layer_loops`, `lc_loops`, an `adaptive_loops` loop that
+   triggered) and no per-site operation (monitor, vector, rule, capture) is recorded into a CUDA graph of its own
+   on the second step with that schedule and replayed afterwards (`LIVECTL_SUB_GRAPH=0` turns it off,
+   `LIVECTL_SUB_GRAPH_ROWS` caps the rows, default 8). Other cases run eagerly every step.
+5. A request whose loop decision leaves it without a loop (an `adaptive_loops` rule that did not trigger)
+   returns to the recorded pass after its prompt step (its later steps are not traced).
+
+Results (Gemma 4 E4B, vLLM 0.35.0, A100): looping requests give the same tokens and log-probs as the eager-mode
+server bit for bit (10 loop specs, `adaptive_loops`, `dynamic_loops` with `timing: next`, live control);
+requests without a loop are bit-identical to a server without the plugin, alone and inside a batch that also
+holds looping requests; time per token of a looping request 19.6–20.3 ms against 8.5 ms for a plain request
+and about 78 ms on the eager-mode server. A step that contains a looping request takes that long for every
+request in it (the batch waits for the sub-batch).
+
+Not supported in graph mode (refused): loop rules with `timing: same` (they would decide inside the recorded
+pass). Multimodal inputs in a looping request were not tested.
+
+## How looping works here (eager mode)
 
 * **Hooks, not patches.** The engine keeps running its own layer loop. livectl registers PyTorch forward hooks on
   the decoder-layer modules; when the engine finishes the last layer of a block, the hook re-invokes the block's
@@ -314,6 +352,7 @@ python tools/loop_optimize.py vllm --out result.json --widths 4,6,8 --repeats 2 
 python tests/test_core_unit.py                 # no engine: toy transformer vs an independent reference
 python tests/test_graph_unit.py [--compile]    # no engine: recorded operations vs the Python hooks, replayed
                                                # from CUDA graphs and under torch.compile (needs a GPU for those)
+python tests/test_subbatch_unit.py             # no engine: graph-mode loops (sub-batch, separate visit caches)
 python tests/lp_feat.py vllm zero|kvsem|adaptive|dyn|speed|fail      # against a running server
 python tests/lp_feat.py vllm batch             # vLLM offline engine (fixed batch composition)
 ```
@@ -324,7 +363,8 @@ are not in this repository yet; they are run from the original development tree 
 
 ## Limits
 
-* Layer loops work in eager mode only; graph mode refuses them (see "Two modes").
+* Layer loops in graph mode: vLLM only (sub-batch); SGLang needs its eager mode for them. A step that holds a
+  looping request is as slow as the sub-batch for every request in it.
 * Graph mode fixes its capacities at start-up (`LIVECTL_GRAPH_*`). A profile that does not fit is refused when it
   is registered; it is not queued and the server does not re-record by itself.
 * Graph mode was tested on vLLM 0.35.0 and SGLang 1.0.1 only (see `compat.md`).

@@ -318,10 +318,11 @@ def test_refusals_are_loud():
     model, core = build("graph", {"LIVECTL_GRAPH_VECTORS": "2", "LIVECTL_GRAPH_ROWS": "3"})
     try:
         for bad, word in (
-            ({"name": "l1", "adapters": ADAPTERS, "layer_loops": [{"start": 2, "end": 4, "repeats": 2}]}, "layer_loops"),
+            # loops are served by the sub-batch, which the engine adapter attaches after warm-up (none here)
+            ({"name": "l1", "adapters": ADAPTERS, "layer_loops": [{"start": 2, "end": 4, "repeats": 2}]}, "layer loops"),
             ({"name": "l2", "adapters": ADAPTERS, "monitors": [{"name": "joy"}],
               "dynamic_loops": [{"name": "d", "start": 2, "end": 4, "max_repeats": 2}],
-              "rules": [{"monitor": "joy", "do": "loop", "loop": "d"}]}, "dynamic_loops"),
+              "rules": [{"monitor": "joy", "do": "loop", "loop": "d"}]}, "layer loops"),
             ({"name": "v3", "adapters": ADAPTERS, "vectors": [{"name": "a", "adapter": "anger", "sites": "1-2"}]},
              "LIVECTL_GRAPH_VECTORS"),
         ):
@@ -345,7 +346,7 @@ def test_refusals_are_loud():
         core.register({"name": "v3", "adapters": ADAPTERS, "vectors": [{"name": "a", "adapter": "anger", "sites": "1-2"}]})
         # inline loops on a request
         rs = core.add_request("lp", {"lc_profile": "flag3", "lc_loops": "[]"})
-        assert rs.failed and "graph mode" in rs.failed["message"]
+        assert rs.failed and "not available yet" in rs.failed["message"]
         # more profile requests in one pass than slots
         for i in range(5):
             core.add_request(f"q{i}", {"lc_profile": "flag3", "lc_id": f"q{i}"})
@@ -355,7 +356,7 @@ def test_refusals_are_loud():
         failed = [core.req[f"q{i}"].failed for i in range(5)]
         assert [f is not None for f in failed] == [False, False, False, True, True], failed
         assert "LIVECTL_GRAPH_ROWS" in failed[3]["message"] and len(forced) == 2
-        print("refusals: loops, missing decision site, full bank, slot reuse, row overflow -> explicit errors")
+        print("refusals: loops (no sub-batch attached), missing decision site, full bank, slot reuse, row overflow -> explicit errors")
     finally:
         for k in ("LIVECTL_GRAPH_VECTORS", "LIVECTL_GRAPH_ROWS"):
             os.environ.pop(k, None)

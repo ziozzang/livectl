@@ -163,7 +163,7 @@ class ReqState:
                  "failed", "coef", "gain", "steer_gain", "rule_mode", "rule_scale", "hold", "stop", "force_next",
                  "events", "t0", "ctl_n", "finished", "forcing", "seen",
                  "loops", "plans_held", "adaptive_pending", "adaptive_rules", "adaptive", "force", "score",
-                 "sampled", "capture", "captured", "capbuf", "capture_steps", "ref_store", "ref_kl", "gx")
+                 "sampled", "capture", "captured", "capbuf", "capture_steps", "ref_store", "ref_kl", "gx", "sub", "sub_done")
 
     def __init__(self, key, prof, lc_id, armed, eos):
         self.key, self.prof, self.lc_id, self.armed, self.eos = key, prof, lc_id, armed, eos
@@ -197,6 +197,8 @@ class ReqState:
         self.capture_steps = None  # with lc_capture_steps: one packed capture per step (diagnostics)
         self.ref_store = self.ref_kl = None
         self.gx = None             # graph mode: the profile whose bank slots this request keeps alive
+        self.sub = False           # graph mode: served by the eager sub-batch (layer loops), see graph.py
+        self.sub_done = False      # graph mode: left the sub-batch (adaptive loop not triggered), see graph.py
 
     def summary(self, trace_from=None):
         p = self.prof

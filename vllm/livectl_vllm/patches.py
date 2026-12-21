@@ -38,6 +38,7 @@ when vLLM compiles the model or captures CUDA graphs -- its default.  LIVECTL_MO
 """
 import json
 import logging
+import os
 
 from livectl_core.compat import selftest_mode
 from livectl_core.core import K_CONTROL, K_ID, K_PROFILE, REQUEST_KEYS, Core, SelfTestError, cache_namespace, \
@@ -106,6 +107,7 @@ def _patch_runner():
 
     from .layers import VllmLayers
     o_load, o_add, o_prep, o_sample, o_remove = R.load_model, R.add_requests, R.prepare_inputs, R.sample, R._remove_request
+    o_attn = R.prepare_attn
 
     def load_model(self, *a, **kw):
         global CORE
@@ -153,29 +155,58 @@ def _patch_runner():
             pre = ib.is_prefilling_np
             before = ib.num_computed_prefill_tokens_np
             done = before + ib.num_scheduled_tokens
-            rows = []
+            rows, sub_rows = [], []
             for b, rid in enumerate(ib.req_ids):
-                if rid in CORE.req:
+                rs = CORE.req.get(rid)
+                if rs is not None and not rs.sub_done:
                     ph, pfx = "decode", 0
                     if pre[b]:
                         ph = "prefill" if done[b] >= ib.prefill_len_np[b] else "prefill_partial"
                         pfx = int(before[b])
-                    rows.append((rid, b, int(st[b]), int(st[b + 1]), ph, pfx))
-            CORE.begin_pass(rows, ib.num_tokens, ib.num_tokens_after_padding, ib.num_reqs)
+                    (sub_rows if rs.sub else rows).append((rid, b, int(st[b]), int(st[b + 1]), ph, pfx))
+            if CORE.mode == "graph":
+                CORE.sub_begin(sub_rows)
+                if rows:
+                    CORE.begin_pass(rows, ib.num_tokens, ib.num_tokens_after_padding, ib.num_reqs)
+                else:
+                    CORE.idle_pass()
+            else:
+                CORE.begin_pass(rows, ib.num_tokens, ib.num_tokens_after_padding, ib.num_reqs)
         elif CORE.batch is not None or CORE.loop.lp is not None:
             CORE.abort_pass()
         return ib
 
+    def prepare_attn(self, input_batch):
+        r = o_attn(self, input_batch)
+        if CORE.mode == "graph" and CORE.subrun is not None:
+            CORE.subrun.saved_attn = r          # the sub-batch builds its attention metadata from these
+        return r
+
     def sample(self, hidden_states, input_batch, grammar_output):
         if CORE.batch is not None:
             CORE.end_pass()
-            if CORE.has_logit_ops and not isinstance(self.sampler, _SamplerProxy):
-                self.sampler = _SamplerProxy(self.sampler)
+        if CORE.mode == "graph" and CORE._sub_rows:
+            cu = input_batch.cu_num_logits_np
+            CORE.sub_run(input_batch, hidden_states, lambda b: int(cu[b + 1]) - 1)
+        if CORE.has_logit_ops and not isinstance(self.sampler, _SamplerProxy):
+            self.sampler = _SamplerProxy(self.sampler)
         return o_sample(self, hidden_states, input_batch, grammar_output)
 
-    R.load_model, R.add_requests, R.prepare_inputs, R.sample, R._remove_request = \
-        load_model, add_requests, prepare_inputs, sample, _remove_request
+    R.load_model, R.add_requests, R.prepare_inputs, R.sample, R._remove_request, R.prepare_attn = \
+        load_model, add_requests, prepare_inputs, sample, _remove_request, prepare_attn
     _DONE["runner"] = True
+
+
+def _attach_sub(runner):
+    """Graph mode: the eager controller for sub-batch requests (layer loops; see subrun.py).  Installed after
+    warm-up, i.e. after vLLM compiled and captured, so its Python hooks are not part of any recording."""
+    from .subrun import PoolLayers, SubRunner, pool_tokens
+    layers = PoolLayers(runner.model, runner, pool_tokens())
+    sub = Core("vllm")
+    sub.install(runner.model, layers)
+    CORE.attach_sub(sub, SubRunner(runner, sub, layers))
+    log.info("livectl: graph-mode sub-batch attached (%d layers, pool %s)", sub.loop.n,
+             json.dumps(CORE.subrun.describe()))
 
 
 def _patch_worker():
@@ -212,6 +243,8 @@ def _patch_worker():
                     if mode == "strict":
                         raise
                     log.error("%s", e)
+        if CORE.mode == "graph" and os.environ.get("LIVECTL_GRAPH_LOOPS", "1") != "0":
+            _attach_sub(self.model_runner)
         return r
 
     Worker.compile_or_warm_up_model = compile_or_warm_up_model
