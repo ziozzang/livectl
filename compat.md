@@ -128,6 +128,40 @@ are importable symbols:
 | `ReqToTokenPool.alloc_rows` / `free_rows` / `write` and the token allocator's `alloc` / `free` hand out rows and slots that the scheduler does not track elsewhere | `sglang/srt/mem_cache/memory_pool.py`, `allocator/` | symbol check; a leak would show in SGLang's own idle memory check |
 | the decode step's next-token logits are `logits_output.next_token_logits` [requests, vocab], written before `ModelRunner.sample` | `ModelRunner.forward` / `sample` | the sub-batch checks the shape and fails its requests |
 
+### Layer loops in graph mode on Gemma 4 12B (vLLM 0.35.0, SGLang 1.0.1)
+
+`google/gemma-4-12B-it` (bf16, 48 layers, no KV-shared layers and no per-layer inputs), one A100 40 GB, the same
+10 loop specs as for E4B (they all fit in 48 layers), temperature 0, top-20 log-probs of every step. Pool for
+the extra visits `LIVECTL_LOOP_POOL_TOKENS=8192` (vLLM). The eager-mode reference servers had to register one
+loop profile at a time: their per-visit caches are full copies of each layer's KV (12.45 GiB for the 10 specs
+at once, above the 12 GiB budget).
+
+| check | vLLM 0.35.0 | SGLang 1.0.1 |
+|---|---|---|
+| looping requests vs the eager server (10 specs x 8 prompts x 32 tokens) | bit-identical 80/80 (2,560/2,560 steps), levels `off` and `probe`; sub-batch decode steps replayed from CUDA graphs (11 recordings, 4,067 replays, 0 failures) | bit-identical 80/80 (2,560/2,560 steps), levels `off` and `probe` |
+| `adaptive_loops`, `dynamic_loops` (`timing: next`), live control vs the eager server | bit-identical for every triggered loop and per-token case; pass count follows the previous token's score 184/184 on both; untriggered adaptive requests: same text 8/8 | bit-identical for every triggered loop and per-token case; pass count follows the previous token's score 184/184 on both; untriggered adaptive requests: same text 7/8 |
+| requests without livectl options vs plugin-free, 24 prompts x 64 tokens | bit-identical 1,536/1,536 steps (levels `off`, `probe`) | bit-identical 1,536/1,536 steps at level `off` (with `fa08b7e`; 0/24 before it); level `probe`: 0/24 (its recorded pass runs the unfused norm, see below) |
+| fixed batch of 8 looping (6 schedules) + 8 plain requests: plain rows vs plugin-free | bit-identical 8/8, twice (offline engine) | bit-identical 8/8, twice (`/generate` with a list) |
+| KV capacity reported by the engine (same memory fraction) | 22,918 tokens plugin-free = level `off` (two starts each, warm compile cache); 22,630 at `probe` | 30,165 tokens (`max_total_num_tokens`, `--mem-fraction-static 0.8`) plugin-free = level `off` |
+| time per token, plain request alone | 20.685 ms (plugin-free 20.685 ms) | 20.161 ms (plugin-free 20.159 / 20.167 ms) |
+| time per token, looping request alone (12–16 x2 / 20–28 x2 / 24–30 x2) | 44.0–45.1 / 45.6–46.7 / 44.8–45.9 ms (3 starts); eager server 79.7 / 85.4 / 82.6 ms | 44.9 / 46.4 / 45.7 ms; eager server 92.6 / 97.7 / 94.7 ms |
+
+What is different from E4B:
+
+* **Every layer owns its KV.** E4B's layers 24–41 read the KV of layers 22/23, so a loop inside 24–41 needs no
+  extra KV and a loop across layer 24 has to give the shared layers the matching copy of the source layer's KV
+  (livectl does; mlxcel's prompt tail trimming does not, issue #3862). On 12B there is no such boundary: every
+  extra visit of every looped layer gets its own pool KV, local (sliding-window) layers 8 KiB per token per visit,
+  global layers (5, 11, ..., 47; one KV head of 512, K = V) less. Any block can be looped.
+* **vLLM 0.35 sizes its KV cache after warm-up.** A server that compiles from scratch keeps about 1 GiB more for
+  transient activations than one that loads the compile cache (19,795 against 22,918 tokens here, with or without
+  the plugin). Compare KV capacity between starts from the same cache state.
+* **SGLang fuses the post-FFN norm on layers without per-layer inputs.** livectl routes those layers through
+  SGLang's unfused path so that its hooks run. Up to `fa08b7e` this applied to every pass, so at level `off`
+  requests without a profile were not bit-identical to the plugin-free server (0/24, about 1% slower). Now the
+  engine's own passes keep the fused kernel at level `off`, and only livectl's sub-batch (and eager mode, and the
+  recording levels `probe` / `steer`, where the hook must run in the recorded pass) use the unfused path.
+
 ## Several GPUs (code review; not run)
 
 Only one GPU was available (Colab A100), so nothing below was measured on several GPUs.

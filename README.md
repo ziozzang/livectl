@@ -308,6 +308,13 @@ holds looping requests; time per token of a looping request 19.6–20.3 ms again
 and about 78 ms on the eager-mode server. A step that contains a looping request takes that long for every
 request in it (the batch waits for the sub-batch).
 
+Gemma 4 12B (no KV-shared layers, A100 40 GB) gives the same picture on vLLM and SGLang: looping requests
+bit-identical to the eager-mode server (80/80), plain requests bit-identical to the plugin-free server and the same
+KV capacity, plain 20.7 / 20.2 ms per token, looping 44–47 ms against 80–98 ms on the eager-mode servers. Every
+layer of 12B owns its KV, so each extra visit of each looped layer takes pool KV (no free visits as on E4B's
+KV-shared layers); size `LIVECTL_LOOP_POOL_TOKENS` to the concurrent looping tokens on small cards (8192 was used
+there). Details in `compat.md`.
+
 Not supported in graph mode (refused): loop rules with `timing: same` (they would decide inside the recorded
 pass). Multimodal inputs in a looping request were not tested.
 
