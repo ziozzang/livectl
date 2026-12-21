@@ -8,7 +8,7 @@ Control calls travel API server -> engine client `collective_rpc` -> engine core
 """
 import json
 
-from livectl_core.http import build_router
+from livectl_core.http import VirtualModelMiddleware, build_router
 
 RPC = "livectl_rpc"
 
@@ -34,6 +34,7 @@ class LiveCtlEndpoint:
 
     def attach_router(self, app):
         app.include_router(build_router(self._rpc, "vllm"))
+        app.add_middleware(VirtualModelMiddleware, engine="vllm")
 
     async def init_state(self, engine_client, state, args):
         self._client = engine_client

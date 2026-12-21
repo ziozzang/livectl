@@ -354,13 +354,14 @@ async def rpc_via_tokenizer_manager(tm, payload):
 def _add_routes():
     if _ST["routes"]:
         return
-    from livectl_core.http import build_router
+    from livectl_core.http import VirtualModelMiddleware, build_router
     from sglang.srt.entrypoints import http_server
 
     async def rpc(payload):
         return await rpc_via_tokenizer_manager(http_server.get_global_state().tokenizer_manager, payload)
 
     http_server.app.include_router(build_router(rpc, "sglang"))
+    http_server.app.add_middleware(VirtualModelMiddleware, engine="sglang")
     _ST["routes"] = True
 
 
