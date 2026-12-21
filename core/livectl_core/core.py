@@ -293,6 +293,15 @@ class Core:
                 continue
             seen.setdefault((int(m.group(1)), SITE_NAME[m.group(2)]), (name, mod))
         keys = sorted(seen, key=lambda k: (k[0], 0 if k[1] == "attn" else 1))
+        # SGLang computes post_feedforward_layernorm inside one fused kernel (norm + residual + layer scalar) on
+        # Gemma 4 models without per-layer inputs (e.g. the 12B dense model), so a hook on that module never runs.
+        # Flipping the layer's has_ple flag routes it through the unfused path with the same arithmetic
+        # (post_ff_norm(h) + residual, then * layer_scalar; no per-layer input when per_layer_input is None).
+        if os.environ.get("LIVECTL_SGL_UNFUSE", "1") != "0":
+            for _name, _mod in model.named_modules():
+                if getattr(_mod, "has_ple", None) is False and hasattr(_mod, "post_feedforward_layernorm") \
+                        and getattr(_mod, "per_layer_input_gate", None) is None:
+                    _mod.has_ple = True
         if not keys:
             raise RuntimeError("livectl: no probe sites (layers.<n>.post_attention_layernorm / "
                                "post_feedforward_layernorm) were found on this model")
