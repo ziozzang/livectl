@@ -47,6 +47,11 @@ from .loops import LoopEngine, LoopError, LoopPass, ReqLoop, expand_schedule, no
 
 SITE_RE = re.compile(r"(?:^|\.)layers\.(\d+)\.(post_attention_layernorm|post_feedforward_layernorm)$")
 SITE_NAME = {"post_attention_layernorm": "attn", "post_feedforward_layernorm": "mlp"}
+if os.environ.get("LIVECTL_SITE_SET") == "qwen4":
+    # Qwen4-Exp / Qwen4-35B-A3B (experimental): the branch outputs before the hyper-connection inject, the same
+    # sites mlxcel scans (qwen4_exp.rs): the mixer output (GatedDeltaNet or attention) and the MoE block output.
+    SITE_RE = re.compile(r"(?:^|\.)layers\.(\d+)\.(linear_attn|self_attn|mlp)$")
+    SITE_NAME = {"linear_attn": "attn", "self_attn": "attn", "mlp": "mlp"}
 NS = "lc|"                      # cache-namespace prefix written by the server (clients cannot use it)
 K_PROFILE, K_ID, K_CONTROL = "lc_profile", "lc_id", "lc_control"
 K_LOOPS, K_FORCE, K_CAPTURE, K_CAPTURE_STEPS, K_REF_STORE, K_REF_KL, K_SCORE = \
