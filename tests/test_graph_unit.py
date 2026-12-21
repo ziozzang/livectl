@@ -127,9 +127,9 @@ PROFILES = [
 PROFILES.append(dict(PROFILES[-1], name="same2", rules=PROFILES[-1]["rules"][:2]))
 
 
-def build(kind, env=None, compiled=False):
+def build(kind, env=None, compiled=False, dev=None):
     torch.manual_seed(0)
-    model = Toy().to(DEV)
+    model = Toy().to(dev or DEV)
     for k, v in (env or {}).items():
         os.environ[k] = v
     os.environ.setdefault("LIVECTL_GRAPH_DECIDE", "4.attn,8.attn")
@@ -147,8 +147,9 @@ def build(kind, env=None, compiled=False):
 class Driver:
     """Runs a schedule of passes.  A request has a prompt of several tokens and then decodes one token per pass."""
 
-    def __init__(self, kind, runner=None, env=None, compiled=False):
-        self.model, self.core = build(kind, env, compiled)
+    def __init__(self, kind, runner=None, env=None, compiled=False, dev=None):
+        self.dev = dev or DEV
+        self.model, self.core = build(kind, env, compiled, dev=self.dev)
         self.runner = runner or (lambda model, x: model(x))
         self.out, self.forced = [], []
 
@@ -171,7 +172,7 @@ class Driver:
             for b, (rid, prof, ntok, phase) in enumerate(batch):
                 rows.append((rid, b, o, o + ntok, phase, 0))
                 o += ntok
-            x = torch.randn(o, H, generator=gen).to(DEV)
+            x = torch.randn(o, H, generator=gen).to(self.dev)
             core.begin_pass(rows, o, o, len(batch))
             y = self.runner(self.model, x)
             forced = core.end_pass()
@@ -520,6 +521,16 @@ def test_cuda_graph_replay_matches_eager():
     compare(e3, g3, what="eager hooks vs CUDA-graph replay, postponed read-back")
     print(f"CUDA-graph replay == eager: max activation difference {worst:.2e}, {len(r.g)} graphs, {nz} probe values; "
           f"profile replaced without re-capture")
+
+
+def test_cpu_same_token_coef_not_aliased():
+    """Regression: on CPU torch.from_numpy(g.Cn).to('cpu') must not alias g.Cn and double same-token coefficients."""
+    e = Driver("eager", dev="cpu").run(schedule(), CONTROLS)
+    g = Driver("graph", dev="cpu").run(schedule(), CONTROLS)
+    compare(e, g, what="CPU eager hooks vs graph hooks (no g.Cn aliasing)")
+    r6_coefs = [x[5][0] for x in e.records()["r6"]["trace"] if x[5][0] > 0]
+    assert r6_coefs and all(abs(c - 0.3) < 1e-6 for c in r6_coefs), f"unexpected r6 same-token coefs: {r6_coefs}"
+    print("cpu regression: same-token coefficient not aliased (0.3 exact)")
 
 
 def test_torch_compile_matches_eager():

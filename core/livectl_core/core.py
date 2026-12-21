@@ -746,7 +746,7 @@ class Core:
                 g.steer_gain = torch.tensor([rs.steer_gain for rs in g.states], device=dev, dtype=torch.float32)
             same = self._rule_state(g)
             if p.n_vec:
-                g.C = torch.from_numpy(g.Cn).to(dev)
+                g.C = torch.from_numpy(g.Cn).to(dev).clone()   # .clone(): on CPU from_numpy shares g.Cn
                 for ri, elig in same:
                     r = p.rules[ri]
                     sc = torch.tensor([rs.rule_scale.get(ri, r["signed"]) * rs.gain if ok else 0.0

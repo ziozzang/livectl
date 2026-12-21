@@ -198,8 +198,10 @@ def reference(model, toks, blocks):
 class Harness:
     """Plays the engine: builds flat batches, assigns KV slots, calls the Core around each forward pass."""
 
-    def __init__(self):
+    def __init__(self, weights=None):
         self.model = Toy().eval()
+        if weights is not None:
+            self.model.load_state_dict(weights)
         self.core = Core("toy")
         self.core.install(self.model, ToyAdapter(self.model))
         self.next_slot = 0
@@ -288,6 +290,7 @@ def test_batch_isolation_and_mixed_schedules():
     names = ["kv_owner_and_readers", None, "birkhoff", "two_blocks", None, "kv_readers_only", "sharpen2"]
     toks = [TOKS, TOKS[::-1], TOKS[2:] + [4, 4], TOKS, [9, 9, 1, 2, 3, 4, 5, 6, 7], TOKS[1:] + [40], TOKS]
     h = Harness()
+    plain = Harness(h.model.state_dict())
     refs = []
     with torch.no_grad():
         for nme, tk in zip(names, toks):
@@ -295,15 +298,24 @@ def test_batch_isolation_and_mixed_schedules():
             refs.append(reference(h.model, tk, blocks))
     for i, (nme, tk) in enumerate(zip(names, toks)):
         h.add(i, tk, SPECS[nme] if nme else None)
+        plain.add(i, tk, None)
     outs = [[] for _ in names]
+    plain_outs = [[] for _ in names]
     for n in [3] + [1] * (len(TOKS) - 3):
-        res = h.step([(i, n) for i in range(len(names))])
+        plan = [(i, n) for i in range(len(names))]
+        res = h.step(plan)
+        plain_res = plain.step(plan)
         for i in range(len(names)):
             outs[i].append(res[i])
+            plain_outs[i].append(plain_res[i])
     for i, nme in enumerate(names):
         got = torch.cat(outs[i])
         if nme is None:
-            assert torch.equal(got, refs[i]), f"row {i} (no loop) is not bit-identical inside a mixed batch"
+            plain_got = torch.cat(plain_outs[i])
+            assert torch.equal(got, plain_got), (
+                f"row {i} (no loop) is not bit-identical to an all-unlooped batch of the same shape"
+            )
+            assert close(got, refs[i]), f"row {i} (no loop) differs from 1-row reference by {(got - refs[i]).abs().max():.3e}"
         else:
             assert close(got, refs[i]), f"row {i} ({nme}) differs in a mixed batch by {(got - refs[i]).abs().max():.3e}"
     assert h.core.loop.counters["multi_version_calls"] > 0      # the shared-KV readers ran once per cache version
