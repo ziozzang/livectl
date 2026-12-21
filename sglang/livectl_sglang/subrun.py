@@ -231,6 +231,65 @@ def _backends(root):
     return [b for b in out if hasattr(b, "forward_metadata") or b is root]
 
 
+_VAR_LEN = ("kv_indices", "aligned_kv_indices")      # metadata index arrays whose length follows the sequence lengths
+
+
+def _fields(obj):
+    if dataclasses.is_dataclass(obj):
+        return [f.name for f in dataclasses.fields(obj)]
+    return list(getattr(obj, "__struct_fields__", ()))
+
+
+def _static(obj, cap):
+    """A copy of an attention-metadata object whose tensors are new persistent buffers (index arrays of variable
+    length get `cap` entries).  Scalars and None are kept."""
+    if isinstance(obj, torch.Tensor):
+        return obj.clone()
+    if isinstance(obj, dict):
+        return {k: _static(v, cap) for k, v in obj.items()}
+    names = _fields(obj)
+    if not names:
+        return obj
+    vals = {}
+    for n in names:
+        v = getattr(obj, n)
+        if isinstance(v, torch.Tensor) and n in _VAR_LEN:
+            b = torch.zeros(max(cap, v.numel()), dtype=v.dtype, device=v.device)
+            b[:v.numel()].copy_(v)
+            vals[n] = b
+        else:
+            vals[n] = _static(v, cap)
+    if dataclasses.is_dataclass(obj):
+        return dataclasses.replace(obj, **vals)
+    return type(obj)(**vals)
+
+
+def _refill(dst, src):
+    """Copy this step's metadata `src` into the persistent buffers of `dst` (made by _static).  False when the
+    layout differs (shape, None-ness, scalar), i.e. the recorded graph does not fit this step."""
+    if isinstance(src, torch.Tensor):
+        if not isinstance(dst, torch.Tensor) or dst.dtype != src.dtype:
+            return False
+        if dst.shape != src.shape:
+            return False
+        dst.copy_(src)
+        return True
+    if isinstance(src, dict):
+        return isinstance(dst, dict) and set(dst) == set(src) and all(_refill(dst[k], src[k]) for k in src)
+    names = _fields(src)
+    if not names:
+        return dst == src
+    for n in names:
+        a, b = getattr(dst, n), getattr(src, n)
+        if isinstance(b, torch.Tensor) and n in _VAR_LEN:
+            if not isinstance(a, torch.Tensor) or b.numel() > a.numel():
+                return False
+            a[:b.numel()].copy_(b)
+        elif not _refill(a, b):
+            return False
+    return True
+
+
 class SubRunner:
     """Runs the sub-batch requests of one forward pass through the eager controller `sub` (a livectl Core)."""
 
@@ -241,6 +300,14 @@ class SubRunner:
         self.ms = 0.0
         self.backends = _backends(runner.attn_backend)
         self._checked = False
+        # recorded decode steps of fixed-loop sub-batches (see _graph_key)
+        self.use_graphs = os.environ.get("LIVECTL_SUB_GRAPH", "1") != "0" and getattr(
+            runner, "lora_manager", None) is None
+        self.max_graph_rows = int(os.environ.get("LIVECTL_SUB_GRAPH_ROWS", "8"))
+        self.graphs, self.seen, self.gpool = {}, {}, None
+        self.counters.update({"graph_replays": 0, "graph_captures": 0, "graph_capture_failed": 0,
+                              "graph_misfit": 0})
+        self._attn_kinds = None
 
     def describe(self):
         return {"kv": "SGLang's own pool (slots taken per looping request)",
@@ -425,21 +492,26 @@ class SubRunner:
                 lm.prepare_lora_batch(sfb)
                 self.counters["lora_rows"] = self.counters.get("lora_rows", 0) + sum(
                     1 for x in (sfb.lora_ids or []) if x is not None)
-            try:
-                self.sub.begin_pass(sub_rows, T, T, R)
-                with get_forward().scoped(forward_batch=sfb):
-                    res = r.model.forward(sfb.input_ids, sfb.positions, sfb)
-                self.sub.end_pass()
-            except BaseException:
-                self.sub.abort_pass()
-                raise
-            finally:
-                self.ly.restore_all()
-                self.ly.ctx = None
-        nl = getattr(res, "next_token_logits", None)
+            nl = None
+            gk = self._graph_key(keys, sfb) if T == R else None
+            if gk is not None and self.graphs.get(gk, 0) is not None:
+                try:
+                    nl = self._graph_step(gk, sfb, ctx, sub_rows, R)
+                finally:
+                    self.ly.restore_all()
+                    self.ly.ctx = None
+                    ctx.use(0)
+            if nl is None:
+                self.ly.ctx = ctx
+                try:
+                    nl = self._eager(sfb, sub_rows, T, R)
+                finally:
+                    self.ly.restore_all()
+                    self.ly.ctx = None
         if nl is None or nl.shape[0] != R:
             raise RuntimeError(f"livectl: the sub-batch forward returned {None if nl is None else tuple(nl.shape)} "
                                f"next-token logits for {R} requests")
+        nl = nl[:R]
         logits[bi] = nl.to(logits.dtype)
         logit_ops = self.sub._logit_ops
         self.sub._logit_ops = None
@@ -448,7 +520,142 @@ class SubRunner:
         self.counters["tokens"] += T
         return (b_idx, logit_ops)
 
+    def _eager(self, sfb, sub_rows, T, R, finish=True, begin=True):
+        """The sub-batch forward pass through the model's own forward with the eager controller."""
+        from sglang.srt.runtime_context import get_forward
+        try:
+            if begin:
+                self.sub.begin_pass(sub_rows, T, T, R)
+            with get_forward().scoped(forward_batch=sfb):
+                res = self.runner.model.forward(sfb.input_ids, sfb.positions, sfb)
+            if finish:
+                self.sub.end_pass()
+            else:
+                self.sub.abort_pass()
+        except BaseException:
+            self.sub.abort_pass()
+            raise
+        return getattr(res, "next_token_logits", None)
+
+    # ------------------------------------------------------------ recorded decode steps ----
+
+    def _lean_key(self, sfb):
+        """The attention backend picks its decode kernel on the host from the batch's lengths (Lean vs split-KV);
+        a recording holds one choice, so the choice is part of the graph key."""
+        be = self.runner.attn_backend
+        gate = getattr(be, "_lean_decode_seqlen_gate", None)
+        if gate is None or getattr(be, "enable_lean_attention", None) is not None:
+            return None
+        if self._attn_kinds is None:
+            kinds = set()
+            for m in self.runner.model.modules():
+                if hasattr(m, "tp_q_head_num") and hasattr(m, "tp_k_head_num") and hasattr(m, "layer_id"):
+                    kinds.add((int(m.tp_q_head_num), int(m.tp_q_head_num // max(1, m.tp_k_head_num)),
+                               bool(getattr(m, "qk_head_dim", 0) != getattr(m, "v_head_dim", 0))))
+            self._attn_kinds = sorted(kinds)
+        return tuple(bool(gate(h, g, sfb.batch_size, sfb.seq_lens_sum, mla)) for h, g, mla in self._attn_kinds)
+
+    def _graph_key(self, keys, sfb):
+        """A decode step of a sub-batch can be replayed from a CUDA graph when what it computes depends only on
+        the token values, positions, cache slots and lengths: every row decodes one token, the schedule is a fixed
+        loop and no row needs a per-site operation of the eager controller.  Other cases run eagerly."""
+        if not self.use_graphs or len(keys) > self.max_graph_rows or not sfb.forward_mode.is_decode():
+            return None
+        sched = None
+        for k in keys:
+            rs = self.sub.req.get(k)
+            if rs is None or rs.adaptive_pending or not rs.loops or any(rl.dynamic for rl in rs.loops):
+                return None
+            p = rs.prof
+            if p is None or p.n_mon or p.n_vec or p.rules or rs.capture is not None or rs.score or rs.force:
+                return None
+            sk = tuple((rl.plan.key, rl.repeats) for rl in rs.loops)
+            if sched is None:
+                sched = sk
+            elif sk != sched:
+                return None
+        return (sched, len(keys), self._lean_key(sfb))
+
+    def _graph_step(self, gk, sfb, ctx, sub_rows, R):
+        """Replay (recording first when the schedule is seen the second time) the decode step.  Returns the
+        next-token logits, or None when this step runs eagerly."""
+        st = self.graphs.get(gk)
+        plans = [self.sub.loop.plans.get(pk) for pk, _ in gk[0]]
+        if st is not None and any(pl is None or id(pl) != i for pl, i in zip(plans, st["plan_ids"])):
+            self.graphs.pop(gk, None)
+            st = None
+        if st is None:
+            n = self.seen.get(gk, 0)
+            self.seen[gk] = n + 1
+            if n < 1:
+                return None
+            return self._capture(gk, sfb, ctx, sub_rows, R, plans)
+        t = time.perf_counter()
+        b = st["buf"]
+        ok = all(_refill(b["md"][p], ctx.md[p]) and _refill(b["loc"][p], ctx.loc[p]) for p in ctx.md)
+        if ok:
+            ok = _refill(b["ids"], sfb.input_ids) and _refill(b["pos"], sfb.positions) and \
+                _refill(b["seq"], sfb.seq_lens)
+        if not ok:
+            self.counters["graph_misfit"] += 1
+            return None
+        self.sub.begin_pass(sub_rows, R, R, R)
+        st["graph"].replay()
+        lp = self.sub.loop.lp
+        if lp is not None:
+            lp.next_base, lp.order_ok = self.sub.loop.n, True
+        bt = self.sub.batch
+        if bt is not None:
+            bt.hit = set(range(len(self.sub.sites)))
+        self.sub.end_pass()
+        self.counters["graph_replays"] += 1
+        self.ms_graph = getattr(self, "ms_graph", 0.0) + 1000.0 * (time.perf_counter() - t)
+        return b["out"]
+
+    def _capture(self, gk, sfb, ctx, sub_rows, R, plans):
+        r = self.runner
+        cap = R * int(getattr(r.model_config, "context_len", 0) or getattr(r.req_to_token_pool, "row_width", 0))
+        b = {"md": {p: {k: _static(v, cap) for k, v in ctx.md[p].items()} for p in ctx.md},
+             "loc": {p: ctx.loc[p].clone() for p in ctx.loc},
+             "ids": sfb.input_ids.clone(), "pos": sfb.positions.clone(), "seq": sfb.seq_lens.clone()}
+        sfb_s = dataclasses.replace(sfb, input_ids=b["ids"], positions=b["pos"], seq_lens=b["seq"],
+                                    out_cache_loc=b["loc"][0])
+        cs = _Ctx()
+        cs.backends, cs.md, cs.loc, cs.virt, cs.plan = ctx.backends, b["md"], b["loc"], ctx.virt, ctx.plan
+        cs.fb, cs.cur = sfb_s, None
+        cs.use(0)
+        self.ly.ctx = cs
+        t = time.perf_counter()
+        # this step's result with the persistent buffers (also warms up the kernels for that metadata)
+        out_now = self._eager(sfb_s, sub_rows, R, R)
+        out_now = out_now.clone() if out_now is not None else None
+        if self.gpool is None:
+            self.gpool = torch.cuda.graph_pool_handle()
+        g = torch.cuda.CUDAGraph()
+        try:
+            torch.cuda.synchronize()
+            self.sub.begin_pass(sub_rows, R, R, R)      # host-side preparation outside the recording
+            cs.use(0)
+            with torch.cuda.graph(g, pool=self.gpool):
+                b["out"] = self._eager(sfb_s, sub_rows, R, R, finish=False, begin=False)
+        except Exception as e:
+            self.counters["graph_capture_failed"] += 1
+            log.warning("livectl: could not record the sub-batch step (%s: %s); it keeps running eagerly",
+                        type(e).__name__, e)
+            self.use_graphs = False
+            try:
+                self.sub.abort_pass()
+            except Exception:
+                pass
+            return out_now
+        self.graphs[gk] = {"graph": g, "buf": b, "plan_ids": [id(pl) for pl in plans]}
+        self.counters["graph_captures"] += 1
+        self.ms_capture = getattr(self, "ms_capture", 0.0) + 1000.0 * (time.perf_counter() - t)
+        return out_now
+
     def status(self):
         return {"counters": dict(self.counters), "host_ms_total": round(self.ms, 1),
+                "host_ms_graph_replay": round(getattr(self, "ms_graph", 0.0), 1),
+                "host_ms_graph_capture": round(getattr(self, "ms_capture", 0.0), 1), "graphs": len(self.graphs),
                 "visit_tokens_held": self.slots.tokens, "visit_tokens_peak": self.slots.peak_tokens,
                 "requests_holding": len(self.slots.held)}
