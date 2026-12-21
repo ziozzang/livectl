@@ -841,8 +841,7 @@ class GraphCore(Core):
         """Graph mode decides per-token loop rules after the step (one token later), as the vector rules; a
         rule that decides inside the forward pass is refused rather than run differently."""
         for r in spec.get("rules") or []:
-            if r.get("do") == "loop" and r.get("timing", "next") == "same" and \
-                    os.environ.get("LIVECTL_GRAPH_LOOP_SAME") != "1":
+            if r.get("do") == "loop" and r.get("timing", "next") == "same":
                 raise GraphUnsupported(f"graph mode: loop rule {r.get('name')!r} has timing=same (decide inside the "
                                        f"forward pass); use timing=next (applied from the next token) or the eager "
                                        f"mode")
